@@ -332,6 +332,24 @@ int object_int(const char *obj, const char *key, int def)
     return end == buf ? def : static_cast<int>(v);
 }
 
+/* 顶层布尔字段：接受 true/false，也接受 1/0。 */
+bool object_bool(const char *obj, const char *key, bool def)
+{
+    const char *vs = nullptr;
+    const char *ve = nullptr;
+    if (!object_field(obj, key, &vs, &ve)) {
+        return def;
+    }
+    const size_t n = static_cast<size_t>(ve - vs);
+    if (n == 4 && _strnicmp(vs, "true", 4) == 0) {
+        return true;
+    }
+    if (n == 5 && _strnicmp(vs, "false", 5) == 0) {
+        return false;
+    }
+    return object_int(obj, key, def ? 1 : 0) != 0;
+}
+
 bool read_text_file(const wchar_t *path, std::string &out)
 {
     HANDLE h = CreateFileW(path, GENERIC_READ,
@@ -1981,6 +1999,33 @@ bool plugin_host_start(const char *config_path_utf8)
 void plugin_host_set_demo_fullscreen(bool on)
 {
     s_demo_fullscreen = on;
+}
+
+bool plugin_host_config_hidden_start()
+{
+    /* 只读取顶层 hidden_start；配置缺失或格式不对时按关闭处理。
+     * 该选项只在进程启动阶段使用（main.cpp 决定是否建托盘图标/日志窗口
+     * 以及是否替换旧实例），不属于热重载范围。 */
+    wchar_t path[MAX_PATH];
+    if (!resolve_config_path(nullptr, path)) {
+        return false;
+    }
+    std::string text;
+    if (!read_text_file(path, text)) {
+        return false;
+    }
+
+    const char *p = text.c_str();
+    if (text.size() >= 3 && static_cast<unsigned char>(p[0]) == 0xEF &&
+        static_cast<unsigned char>(p[1]) == 0xBB &&
+        static_cast<unsigned char>(p[2]) == 0xBF) {
+        p += 3;
+    }
+    p = skip_ws(p);
+    if (*p != '{') {
+        return false;
+    }
+    return object_bool(p, "hidden_start", false);
 }
 
 void plugin_host_reload()

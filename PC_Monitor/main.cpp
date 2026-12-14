@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -639,8 +640,9 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 }
 
 // 隐藏的普通顶层窗口：不显示、不占任务栏，但能接收 TaskbarCreated 广播，
-// 也是托盘菜单的弹出宿主。
-bool tray_create(HINSTANCE instance)
+// 也是托盘菜单的弹出宿主。with_icon=false 用于全隐藏启动：只保留这个
+// 隐藏窗口（接收正常退出请求），不添加通知区域图标。
+bool tray_create(HINSTANCE instance, bool with_icon)
 {
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -658,6 +660,11 @@ bool tray_create(HINSTANCE instance)
         return false;
     }
 
+    g_taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
+    if (!with_icon) {
+        return true;
+    }
+
     g_tray_icon = static_cast<HICON>(LoadImageW(
         instance, MAKEINTRESOURCEW(IDI_PLUGPET), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
@@ -672,7 +679,6 @@ bool tray_create(HINSTANCE instance)
     if (!tray_add_icon()) {
         return false;
     }
-    g_taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
     return true;
 }
 
@@ -689,6 +695,88 @@ void tray_destroy()
         }
         g_tray_hwnd = nullptr;
     }
+}
+
+/* ==================== 替换旧实例（全隐藏启动） ==================== */
+
+// EnumWindows 会枚举隐藏的顶层窗口；只认本程序托盘窗口的类名。
+struct FindWindowCtx {
+    DWORD pid;
+    HWND hwnd;
+};
+
+BOOL CALLBACK find_tray_window_cb(HWND hwnd, LPARAM param)
+{
+    FindWindowCtx *ctx = reinterpret_cast<FindWindowCtx *>(param);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) {
+        return TRUE;
+    }
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0 &&
+        wcscmp(cls, kTrayClass) == 0) {
+        ctx->hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// 扫描同一可执行文件的旧实例并让位给它。先向旧的隐藏窗口发 WM_CLOSE，
+// 让旧实例走完整 shutdown（插件的 disable 能清理设备上的 ml 组件）；
+// 5 秒内不退出才强杀。返回结束的实例数。
+int close_previous_instances()
+{
+    wchar_t self[MAX_PATH];
+    wchar_t self_full[MAX_PATH];
+    if (GetModuleFileNameW(nullptr, self, MAX_PATH) == 0 ||
+        GetFullPathNameW(self, MAX_PATH, self_full, nullptr) == 0) {
+        return 0;
+    }
+    const DWORD self_pid = GetCurrentProcessId();
+
+    int closed = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == 0 || pe.th32ProcessID == self_pid) {
+                continue;
+            }
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                                          PROCESS_TERMINATE | SYNCHRONIZE,
+                                      FALSE, pe.th32ProcessID);
+            if (proc == nullptr) {
+                continue;
+            }
+            // 只结束同一个 exe 文件（含完整路径，避免误杀其它目录的 main.exe）。
+            wchar_t path[MAX_PATH];
+            DWORD len = MAX_PATH;
+            if (!QueryFullProcessImageNameW(proc, 0, path, &len) ||
+                _wcsicmp(path, self_full) != 0) {
+                CloseHandle(proc);
+                continue;
+            }
+
+            FindWindowCtx ctx = {pe.th32ProcessID, nullptr};
+            EnumWindows(find_tray_window_cb, reinterpret_cast<LPARAM>(&ctx));
+            if (ctx.hwnd != nullptr) {
+                PostMessageW(ctx.hwnd, WM_CLOSE, 0, 0);
+            }
+            if (WaitForSingleObject(proc, 5000) == WAIT_TIMEOUT) {
+                TerminateProcess(proc, 0);
+                WaitForSingleObject(proc, 2000);
+            }
+            CloseHandle(proc);
+            ++closed;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return closed;
 }
 
 BOOL WINAPI console_ctrl_handler(DWORD type)
@@ -800,7 +888,7 @@ int run_demo_watch()
     return 0;
 }
 
-void print_banner(bool log_window)
+void print_banner(bool tray_mode, bool hidden_ui)
 {
     std::puts("================================================================");
     std::puts(" PC_Monitor - ESP32 host (M/R plugin framework)");
@@ -810,7 +898,10 @@ void print_banner(bool log_window)
     std::puts(" Plugin config changes are reloaded automatically within 2s.");
     std::puts(" Serial: probes COM ports with \"cn:esp\", binds \"bk:esp\".");
     std::puts(" Resident mode - idle CPU is near zero.");
-    if (log_window) {
+    if (hidden_ui) {
+        std::puts(" Hidden start (hidden_start=true): no tray icon, no window.");
+        std::puts(" Stop it from Task Manager to quit.");
+    } else if (tray_mode) {
         std::puts(" The tray icon stays in the notification area.");
         std::puts(" Right-click the tray icon: Reload / Exit.");
         std::puts(" Double-click the tray icon to show this log window.");
@@ -830,12 +921,31 @@ void print_usage()
     std::puts("  (no option)  Resident in the notification area. Right-click the");
     std::puts("               icon for Reload / Exit; double-click it to show the");
     std::puts("               log window.");
+    std::puts("               With top-level \"hidden_start\": true in config.json,");
+    std::puts("               run fully hidden (no tray icon, replaces an older");
+    std::puts("               instance; stop it from Task Manager).");
     std::puts("  --console    Resident mode with a visible console (Ctrl+C quits).");
 }
 
 // 托盘常驻模式。console_mode=false 时使用隐藏的日志窗口，只留托盘图标。
-int run_resident(bool console_mode)
+// hidden_start=true 时进入“全隐藏启动”：先替换旧实例，不建日志窗口，
+// 也不添加托盘图标（任务栏隐藏区看不到，只能从任务管理器结束）。
+int run_resident(bool console_mode, bool hidden_start)
 {
+    const bool hidden_ui = hidden_start && !console_mode;
+
+    if (hidden_ui) {
+        // 先扫旧实例并让位：正常情况下旧实例收到 WM_CLOSE 后自行退出，
+        // 释放下面同名的单实例互斥体。
+        const int closed = close_previous_instances();
+        if (closed > 0) {
+            wchar_t note[128];
+            swprintf(note, ARRAYSIZE(note),
+                     L"[resident] replaced %d previous instance(s)\n", closed);
+            OutputDebugStringW(note);
+        }
+    }
+
     HANDLE instance_mutex =
         CreateMutexW(nullptr, FALSE, L"Local\\PlugPetMonitorResident");
     if (instance_mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -843,16 +953,18 @@ int run_resident(bool console_mode)
         return 0;
     }
 
-    if (!console_mode) {
+    if (!console_mode && !hidden_ui) {
         // 独立日志窗口：启动时隐藏，日志从第一条开始保留；点 X 只隐藏。
         log_window_create(GetModuleHandleW(nullptr));
     }
 
     const bool output_ready = g_console_ready || g_log_ready;
 
-    if (!tray_create(GetModuleHandleW(nullptr))) {
+    if (!tray_create(GetModuleHandleW(nullptr), !hidden_ui)) {
         if (output_ready) {
             print_error("[tray] failed to create the tray icon\n");
+        } else if (hidden_ui) {
+            OutputDebugStringW(L"[tray] failed to create the hidden window\n");
         } else {
             MessageBoxW(nullptr,
                         L"Failed to create the notification-area icon.",
@@ -882,7 +994,7 @@ int run_resident(bool console_mode)
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
     }
 
-    print_banner(!console_mode);
+    print_banner(!console_mode, hidden_ui);
 
     if (!esp32_serial_connect()) {
         std::puts("[serial] warning: no ESP32 bound; plugins still run.");
@@ -902,7 +1014,13 @@ int run_resident(bool console_mode)
             swprintf(text, ARRAYSIZE(text),
                      L"SetWindowsHookEx failed: %lu",
                      static_cast<unsigned long>(err));
-            MessageBoxW(nullptr, text, L"PlugPet Monitor", MB_ICONERROR);
+            // 全隐藏启动不能弹窗暴露界面，只写调试输出。
+            if (hidden_ui) {
+                OutputDebugStringW(text);
+                OutputDebugStringW(L"\n");
+            } else {
+                MessageBoxW(nullptr, text, L"PlugPet Monitor", MB_ICONERROR);
+            }
         }
         shutdown_all();
         log_window_destroy();
@@ -973,7 +1091,12 @@ int main(int argc, char **argv)
         }
     }
 
-    return run_resident(console_mode);
+    // 无参数启动时按 config.json 顶层的 hidden_start 决定是否全隐藏运行。
+    bool hidden_start = false;
+    if (argc == 1) {
+        hidden_start = plugin_host_config_hidden_start();
+    }
+    return run_resident(console_mode, hidden_start);
 }
 
 // -mwindows（GUI 子系统）的入口；CRT 已装好 __argc/__argv，转交 main。

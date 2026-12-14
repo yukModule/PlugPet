@@ -1054,6 +1054,7 @@ int moncfg_load(moncfg *cfg)
         cfg->executor_count = 0;
         cfg->binding_count = 0;
         cfg->version = 3;
+        cfg->hidden_start = 0;
         cfg->analysis_interval_ms = 5000;
         cfg->min_probability = 50;
 
@@ -1081,6 +1082,7 @@ int moncfg_load(moncfg *cfg)
         }
 
         cfg->version = json_get_int(text, "version", 3);
+        cfg->hidden_start = json_get_bool(text, "hidden_start", 0);
         cfg->analysis_interval_ms =
             json_get_int(text, "analysis_interval_ms", 5000);
         cfg->min_probability = json_get_int(text, "min_probability", 50);
@@ -1255,6 +1257,8 @@ int moncfg_save(moncfg *cfg)
                 return 0;
         }
         fprintf(f, "{\n  \"version\": %d,\n", cfg->version ? cfg->version : 3);
+        fprintf(f, "  \"hidden_start\": %s,\n",
+                cfg->hidden_start ? "true" : "false");
         fprintf(f, "  \"analysis_interval_ms\": %d,\n",
                 cfg->analysis_interval_ms);
         fprintf(f, "  \"min_probability\": %d,\n", cfg->min_probability);

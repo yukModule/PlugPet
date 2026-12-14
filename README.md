@@ -176,7 +176,10 @@ main.exe --demo-watch
 双击 `main.exe` 后不会弹出控制台，只在通知区域（任务栏隐藏区）留一个与
 PC_Assistant 相同的小图标：**右键**只有「重载」和「退出」，**双击**显示
 黑底等宽字体的日志窗口（包含启动日志）。**点 X 只隐藏窗口，程序继续在
-托盘运行**，退出必须使用右键菜单。`--console` 用于保持真实控制台可见的
+托盘运行**，退出必须使用右键菜单。把 `config.json` 顶层的
+`"hidden_start"` 设为 `true` 后改为全隐藏启动：没有托盘图标和窗口，
+启动时会关闭同一路径的旧实例并保留新实例，只能从任务管理器结束进程；
+该开关只在启动时读取。`--console` 用于保持真实控制台可见的
 调试模式。`main.exe` 默认自动扫描 COM 口并握手；`--plugin-selftest`
 可离线检查插件；`--demo HELLO` 和 `--demo-watch` 用于有设备连接时测试
 字母雨和金币雨。
@@ -430,6 +433,7 @@ touchLD=[sa:1,6,70,x,2,,,b],[ul:all]
 
 ```json
 {
+  "hidden_start": false,
   "analysis_interval_ms": 5000,
   "min_probability": 50,
   "monitors": [
@@ -454,6 +458,7 @@ touchLD=[sa:1,6,70,x,2,,,b],[ul:all]
 }
 ```
 
+- **`hidden_start`**：`true` 时全隐藏启动——不显示托盘图标和窗口（只能在任务管理器结束），启动时自动关闭同一路径的旧实例并保留新实例
 - **`bindings`**：模式 → R 列表；存在 `links` 时优先按 `(monitor, mode)` 精确匹配
 - **`behaviors`**：M 命中后、启用 R 前顺序执行 `serial` / `delay` / `wait_serial` / `log`
 - **`persist`**：分析失败时是否沿用上次 R（PC_Assistant 的“分析失败沿用”开关）

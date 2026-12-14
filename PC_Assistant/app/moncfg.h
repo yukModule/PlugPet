@@ -96,6 +96,7 @@ typedef struct moncfg {
         wchar_t config_path[512];
         char config_path_u8[MONCFG_PATH_MAX];
         int version;
+        int hidden_start;                    /* 全隐藏启动（原样保留） */
         int analysis_interval_ms;
         int min_probability;
         int monitor_count;

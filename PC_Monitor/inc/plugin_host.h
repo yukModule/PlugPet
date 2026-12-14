@@ -38,3 +38,7 @@ bool plugin_host_selftest(const char *config_path_utf8);
 // 联调辅助：强制 is_fullscreen() 返回 true（用于 --demo-watch 验证
 // Watching → Coin Rain 全链路，不影响正常运行）。
 void plugin_host_set_demo_fullscreen(bool on);
+
+// 读取 config.json 顶层的 hidden_start（默认 false）。供 main.cpp 在创建
+// 任何窗口之前决定“全隐藏启动”：不建托盘图标/日志窗口，并先替换旧实例。
+bool plugin_host_config_hidden_start();
