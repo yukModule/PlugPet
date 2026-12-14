@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "hidden_start": true,
+  "hidden_start": false,
   "analysis_interval_ms": 5000,
   "min_probability": 50,
   "monitors": [
