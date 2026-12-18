@@ -39,8 +39,8 @@ if not exist "%TOOLS%\stage_fw.py" (
     >&2 echo [FAIL] Missing "%TOOLS%\stage_fw.py".
     exit /b 1
 )
-set "IDF_BUILD=%ROOT%..\ESP_drive\build"
-set "PIO_BUILD=%ROOT%..\ESP_drive\.pio\build\esp32s3_n16r8"
+set "IDF_BUILD=%ROOT%..\PlugPet\ESP_drive\build"
+set "PIO_BUILD=%ROOT%..\PlugPet\ESP_drive\.pio\build\esp32s3_n16r8"
 if exist "%IDF_BUILD%\flasher_args.json" goto stage_idf
 if exist "%PIO_BUILD%\firmware.bin" goto stage_pio
 echo [stage] No build output found. Using the files already in ESP_Firmware.

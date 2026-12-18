@@ -38,8 +38,8 @@ DL_FW.bat COM7 115200     :: 指定串口和波特率（连接不稳时降低）
 DL_FW.bat --stage         :: 只刷新 ESP_Firmware，不烧录
 ```
 
-- 在源码仓库里运行时，脚本会优先把 `ESP_drive\build`（ESP-IDF）或
-  `ESP_drive\.pio\build\esp32s3_n16r8`（PlatformIO）的最新产物整理成
+- 在源码仓库里运行时，脚本会优先把 `PlugPet\ESP_drive\build`（ESP-IDF）或
+  `PlugPet\ESP_drive\.pio\build\esp32s3_n16r8`（PlatformIO）的最新产物整理成
   `ESP_Firmware` 里的固定文件名再烧录；发布副本没有构建目录时直接使用随包镜像。
 - 烧录写入 `0x0` 的 bootloader、`0x8000` 的分区表和 `0x10000` 的应用，
   不会擦除 `0x400000` 起的 `petdata` 资源分区。

@@ -12,13 +12,15 @@ PlugPet 是一款基于 ESP32-S3 的插件化桌宠。Windows 端的 **M 插件*
 | 我想做什么 | 从哪里开始 |
 |---|---|
 | 第一次组装 ESP32-S3 N16R8 和 ST7789 屏幕 | [接线与烧录](#快速上手) |
-| 已有固件，播放自己的 GIF | [WebUI 素材制作](PC_Assistant_WebUI/README.md#制作素材并在设备播放) |
+| 已有固件，播放自己的 GIF | [WebUI 素材制作](PlugPet/PC_Assistant_WebUI/README.md#制作素材并在设备播放) |
 | 直接使用 Windows 发布包 | [发布目录使用说明](release/README.md) |
-| 为桌宠添加新行为 | [M/R 插件开发](PC_Patch/README.md) · [宿主配置](PC_Monitor/README.md) |
+| 为桌宠添加新行为 | [M/R 插件开发](PlugPet/PC_Patch/README.md) · [宿主配置](PlugPet/PC_Monitor/README.md) |
 
 ---
 
-[接线与烧录](#快速上手) · [WebUI 使用说明](PC_Assistant_WebUI/README.md) · [固件与串口指令](ESP_drive/README.md) · [更新日志](CHANGELOG.md)
+[接线与烧录](#快速上手) · [WebUI 使用说明](PlugPet/PC_Assistant_WebUI/README.md) · [固件与串口指令](PlugPet/ESP_drive/README.md) · [更新日志](CHANGELOG.md)
+
+外壳模型、打印方向及触摸铜箔位置见[外壳装配说明](document/shell/README.md)。
 
 构建验证和实机验收见[项目检查](document/项目检查.md)。
 
@@ -74,7 +76,7 @@ ESP32-S3 的 TF 卡使用 **4 位 SDMMC**。卡座应引出 CMD 与四条 DAT �
 CMD 和 DAT0–DAT3 各用约 10 kΩ 上拉到 3V3。卡座已经带上拉时可沿用。
 [Espressif SD 卡上拉说明](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/peripherals/sd_pullup_requirements.html)
 
-完整的 GPIO 定义见 [board_pins.h](ESP_drive/main/board_pins.h)。
+完整的 GPIO 定义见 [board_pins.h](PlugPet/ESP_drive/main/board_pins.h)。
 
 #### USB 转串口
 
@@ -108,11 +110,11 @@ release\DL_FW.bat --stage    :: 只从 ESP_drive 构建目录刷新 ESP_Firmware
 
 #### 从源码编译并烧录（PlatformIO）
 
-1. 安装 VS Code 的 **PlatformIO IDE** 扩展，打开仓库里的 `ESP_drive/` 文件夹。
+1. 安装 VS Code 的 **PlatformIO IDE** 扩展，打开仓库里的 `PlugPet/ESP_drive/` 文件夹。
 2. 用数据线连接开发板。在 PlatformIO 终端执行 `pio device list`，记下新增的 COM 口。烧录前关闭占用该端口的监视器、上位机连接或插件宿主。
 3. 在 **Project Tasks** 里展开 `esp32s3_n16r8`，依次点 **Build → Upload → Monitor**。首次烧录使用 **Upload**，一并写入引导程序和分区表。
 
-也可在 `ESP_drive/` 的 PlatformIO 终端执行以下命令，将 `COM7` 替换为实际串口。
+也可在 `PlugPet/ESP_drive/` 的 PlatformIO 终端执行以下命令，将 `COM7` 替换为实际串口。
 
 ```powershell
 pio device list
@@ -124,7 +126,7 @@ pio device monitor -e esp32s3_n16r8 --port COM7 --echo --eol LF
 - **停在 `Connecting…`**：CH340N 手动下载版可按住 **BOOT**，轻按并松开 **RESET/EN**，再松开 **BOOT**，然后重试 Upload。ESP32-S3 下载时 GPIO46 应悬空或保持低电平。烧完若还停在下载模式，松开 BOOT 后单按 RESET 重启。
   [Espressif 下载模式说明](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/advanced-topics/boot-mode-selection.html)
 - **没有 COM 口**：在设备管理器确认插拔时是否出现新串口，再排查数据线、USB 口和板载转串口驱动。
-- **编译报 `No module named 'idf_component_manager'`**：按构建日志确认虚拟环境路径，见 [PlatformIO 常见错误](ESP_drive/README.md#windows-首次配置缺少组件管理器)。原生 ESP-IDF 用户可用 [固件目录里的批处理](ESP_drive/README.md#原生-esp-idf)。
+- **编译报 `No module named 'idf_component_manager'`**：按构建日志确认虚拟环境路径，见 [PlatformIO 常见错误](PlugPet/ESP_drive/README.md#windows-首次配置缺少组件管理器)。原生 ESP-IDF 用户可用 [固件目录里的批处理](PlugPet/ESP_drive/README.md#原生-esp-idf)。
 
 ### 3. 准备资源并验证设备
 
@@ -153,7 +155,7 @@ pio device monitor -e esp32s3_n16r8 --port COM7 --echo --eol LF
 
 **换电脑恢复配置**：先连接 ESP32，在「设备」或「触摸事件」点击「读取设备配置」。没有本地工作区时可直接从「设备」进入。校验通过后确认替换，程序会备份已有文件到 `sdcard/config.txt.*.bak` 并重新加载。未保存的编辑会丢失，请提前保存。只读取设备当前挂载的 `config.txt`（最多 64 KiB），不会写卡。预览用的图片、动画帧、字体及独立界面文件请另从 TF 卡复制。需要支持 `cfg:read` 的固件，旧版可用读卡器将卡根目录的配置复制回本地。
 
-**只改触摸事件、开机动作或播放参数时**，保存后点击「设备 → 发送配置」，通过 UART 更新 TF 卡上的 `config.txt`。需要支持 [配置传输协议](ESP_drive/README.md#更新-tf-卡配置) 的固件。新增素材仍需复制到卡上。
+**只改触摸事件、开机动作或播放参数时**，保存后点击「设备 → 发送配置」，通过 UART 更新 TF 卡上的 `config.txt`。需要支持 [配置传输协议](PlugPet/ESP_drive/README.md#更新-tf-卡配置) 的固件。新增素材仍需复制到卡上。
 
 1. 打开 [PC_Assistant.exe](release/PC_Assistant.exe)，进入 **工作区 → 加载配置**。应用使用同级的 `sdcard/` 和 `PC_Monitor/`，使用发布包时请保留这两个目录。
 2. 点击顶栏的 ESP32 连接状态进入 **设备** 页。COM 口留空可自动查找，也可填写实际端口后点 **连接**。如果独立的插件宿主正在使用串口，从托盘菜单退出宿主后再连接。
@@ -229,7 +231,7 @@ PC_Assistant 相同的小图标：**右键**只有「重载」和「退出」，
 
 ### 插件 ABI v4
 
-插件是导出 `plugin_get_api()` 的 DLL，通过 `PC_Patch/include/plugin_api.h`
+插件是导出 `plugin_get_api()` 的 DLL，通过 `PlugPet/PC_Patch/include/plugin_api.h`
 与宿主交互：
 
 - `manifest`：`display_name` / `description` / `kind` / `inputs` / `outputs`，
@@ -247,38 +249,16 @@ M 的一个模式输出口只连接一个 R，一个 R 可被多个 M 连接；�
 ## 目录结构
 
 ```
-PlugPet/
-├─ ESP_drive/                 ESP32-S3 固件（在 VS Code 中打开此目录）
-│  ├─ platformio.ini          PlatformIO 开发板、工具链与串口设置
-│  ├─ boards/plugpet_n16r8.json  N16R8 板型定义
-│  ├─ sdkconfig.defaults      Flash、PSRAM、LVGL 等 ESP-IDF 配置
-│  ├─ partitions.csv          Flash 分区表
-│  ├─ main/main.c             显示 / 配置 / 动画缓存 / LVGL / 串口 / 事件
-│  ├─ main/board_pins.h       屏幕、SD 卡和触摸引脚
-│  ├─ main/idf_component.yml  LVGL 依赖
-│  └─ README.md               固件详细文档
-│
-├─ PC_Monitor/                M/R 插件宿主（托盘静默 + 日志窗口）
-│  ├─ main.cpp                生命周期与自检入口
-│  ├─ inc/ src/               键盘钩子 / 插件宿主 / 串口
-│  ├─ config.json             M/R 列表、绑定、冷却、行为
-│  └─ README.md               宿主与配置说明
-│
-├─ PC_Patch/                  插件源码
-│  ├─ include/plugin_api.h    插件 ABI v4
-│  ├─ M_patch/Activity Monitor/
-│  ├─ M_patch/Watching Monitor/
-│  ├─ R_patch/Letter Rain/
-│  ├─ R_patch/Coin Rain/
-│  └─ R_patch/Response/        可配置的通用响应 DLL
-│
-├─ PC_Assistant/              LCUI 图形化开发助手
-│  ├─ app/                    界面、配置读写、动画/UI 预览、串口联调
-│  ├─ include/ lib/ src/      LCUI 可编译子集
-│  ├─ style/                  界面参考样式
-│  ├─ build.bat               编译并复制 exe
-│  └─ README.md               助手使用说明
-│
+仓库根目录/
+├─ PlugPet/                   固件与 Windows 程序源码
+│  ├─ ESP_drive/              ESP32-S3 固件，PlatformIO 与 ESP-IDF 在此构建
+│  ├─ PC_Assistant_WebUI/     Vue 编辑器、本机服务及串口桥接
+│  ├─ PC_Assistant/           LCUI 原生上位机
+│  ├─ PC_Monitor/             Windows 插件宿主
+│  └─ PC_Patch/               插件 ABI、示例及 M/R 插件源码
+├─ shared/                    上位机与宿主共享的串口代码
+├─ shell/                     SolidWorks 零件、装配体和 STL 打印模型
+├─ document/shell/            外壳装配说明和铜箔裁切模板
 ├─ utils/                     资源与测试工具
 │  ├─ img2esp.py              图片/帧序列 → .espimg
 │  ├─ gif2img.py              GIF → 逐帧 PNG
@@ -306,17 +286,23 @@ PlugPet/
 ## Windows 从源码构建
 
 ```bat
+:: 以下命令均从仓库根目录执行。修改前端后先更新 HTML
+pushd PlugPet\PC_Assistant_WebUI
+call npm ci
+call npm run build
+popd
+
 :: 编译上位机、宿主及 5 个插件，输出到 release\
 build_release.bat
 build_release.bat "D:\PlugPet 发布"
 
 :: 单独构建 PC_Monitor（从 Git Bash 调用时需显式指定 SHELL）
-cd PC_Monitor
+pushd PlugPet\PC_Monitor
 make SHELL=cmd.exe
+popd
 
 :: PC_Assistant
-cd PC_Assistant
-build.bat
+call PlugPet\PC_Assistant\build.bat
 ```
 
 发布脚本先构建上位机、宿主和插件，再更新输出目录。已有的插件配置、
@@ -425,7 +411,7 @@ touchLD=[sa:1,6,70,x,2,,,b],[ul:all]
 
 先把待机动画和打字动画复制到 TF 卡。在 **监控助手** 选中 **通用响应** 节点，分别设置激活、停止输入和退出时的动作。点击「动画」或「界面」可轮换工作区资源，也可以粘贴指令编辑器生成的命令。将等待时间设为 `5000` 毫秒，点击 **保存响应**。
 
-点击活动监控的输出口，再点击通用响应的 **打字** 输入口，即可将这条连接从字母雨改为通用响应。运行插件宿主后，识别到打字模式时播放激活动画。停止按键 5 秒后执行延时动作，再次输入时重新激活。宿主切换模式并停用插件时执行退出动作。详见 [通用响应配置](PC_Patch/README.md#通用响应)。
+点击活动监控的输出口，再点击通用响应的 **打字** 输入口，即可将这条连接从字母雨改为通用响应。运行插件宿主后，识别到打字模式时播放激活动画。停止按键 5 秒后执行延时动作，再次输入时重新激活。宿主切换模式并停用插件时执行退出动作。详见 [通用响应配置](PlugPet/PC_Patch/README.md#通用响应)。
 
 ## PC_Monitor 配置要点
 
@@ -498,10 +484,10 @@ touchLD=[sa:1,6,70,x,2,,,b],[ul:all]
 
 ## 相关文档
 
-- [固件配置、串口指令与 LVGL 显示](ESP_drive/README.md)
-- [插件宿主时序与配置](PC_Monitor/README.md)
-- [M/R 插件开发与 ABI](PC_Patch/README.md)
-- [图形化助手各页面说明](PC_Assistant/README.md)
+- [固件配置、串口指令与 LVGL 显示](PlugPet/ESP_drive/README.md)
+- [插件宿主时序与配置](PlugPet/PC_Monitor/README.md)
+- [M/R 插件开发与 ABI](PlugPet/PC_Patch/README.md)
+- [图形化助手各页面说明](PlugPet/PC_Assistant/README.md)
 - [串口功能指令表（Excel）](document/功能指令表.xlsx)
 
 维护者在本地提交后，可以用仓库根目录的 `push_git.bat` 推送两个仓库。指定 `pre` 或 `main` 参数可分别推送到 `yukModule/PlugPet:pre` 或 `ChlorophyTeio/PlugPet-pre:main`。
