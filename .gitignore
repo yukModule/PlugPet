@@ -17,32 +17,33 @@ __pycache__/
 
 # ---------- ESP_drive（ESP-IDF 固件工程）----------
 # 编译产物，可用 build.bat 重新生成
-ESP_drive/build/
+PlugPet/ESP_drive/build/
 # 组件管理器按 main/idf_component.yml + dependencies.lock 自动下载
-ESP_drive/managed_components/
+PlugPet/ESP_drive/managed_components/
 # 由 sdkconfig.defaults 生成
-ESP_drive/sdkconfig
-ESP_drive/sdkconfig.old
+PlugPet/ESP_drive/sdkconfig
+PlugPet/ESP_drive/sdkconfig.old
 assets/output
 
 # ---------- PC_Assistant（LCUI 开发助手）----------
 # CMake 构建目录与导出的 exe
-PC_Assistant/build/
-PC_Assistant/release/
+PlugPet/PC_Assistant/build/
+PlugPet/PC_Assistant/release/
 
 # ---------- PC_Monitor（M/R 插件宿主）----------
-PC_Monitor/main.exe
-PC_Monitor/obj/
+PlugPet/PC_Monitor/PC_Monitor.exe
+PlugPet/PC_Monitor/obj/
 
 # ---------- PC_Patch（插件源码，编译产物）----------
-PC_Patch/**/obj/
-PC_Patch/**/*.dll
+PlugPet/PC_Patch/**/obj/
+PlugPet/PC_Patch/**/*.dll
 
 
 # ---------- 本地调试 / 临时目录 ----------
 temp/
 CLAUDE.md
-
+AGENT.md
+Task
 # ---------- IDE 配置（含本机绝对路径）----------
 .vscode/
 

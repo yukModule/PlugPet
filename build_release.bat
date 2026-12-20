@@ -26,14 +26,15 @@ if errorlevel 1 (
 pushd "%~dp0"
 if errorlevel 1 exit /b 1
 set "ROOT=%CD%"
+set "SRC=%CD%\PlugPet"
 set "STEP=Build plugins"
 call :plugins build
 if not "%ERRORLEVEL%"=="0" goto fail
 set "STEP=Build PC_Monitor"
-call :build "%ROOT%\PC_Monitor"
+call :build "%SRC%\PC_Monitor"
 if not "%ERRORLEVEL%"=="0" goto fail
 set "STEP=Build PC_Assistant"
-call "%ROOT%\PC_Assistant\build.bat" "%ROOT%\PC_Assistant\release"
+call "%SRC%\PC_Assistant\build.bat" "%SRC%\PC_Assistant\release"
 if not "%ERRORLEVEL%"=="0" goto fail
 
 set "STEP=Prepare release directory"
@@ -46,12 +47,19 @@ call :plugins publish
 if not "%ERRORLEVEL%"=="0" goto fail
 
 set "STEP=Publish PC_Monitor"
-call :copy_file "%ROOT%\PC_Monitor\main.exe" "%MON%\main.exe"
+call :copy_file "%SRC%\PC_Monitor\PC_Monitor.exe" "%MON%\PC_Monitor.exe"
 if not "%ERRORLEVEL%"=="0" goto fail
 call :seed "%ROOT%\release\PC_Monitor\config.json" "%MON%\config.json"
 if not "%ERRORLEVEL%"=="0" goto fail
 set "STEP=Publish PC_Assistant"
-call :copy_file "%ROOT%\PC_Assistant\release\PC_Assistant.exe" "%OUT%\PC_Assistant.exe"
+call :copy_file "%SRC%\PC_Assistant\release\PC_Assistant.exe" "%OUT%\PC_Assistant.exe"
+if not "%ERRORLEVEL%"=="0" goto fail
+set "STEP=Publish WebUI"
+call "%SRC%\PC_Assistant_WebUI\build_host.bat" "%OUT%"
+if not "%ERRORLEVEL%"=="0" goto fail
+call :copy_file "%SRC%\PC_Assistant_WebUI\PC_Assistant.html" "%OUT%\PC_Assistant.html"
+if not "%ERRORLEVEL%"=="0" goto fail
+call :seed "%ROOT%\release\Start_WebUI.bat" "%OUT%\Start_WebUI.bat"
 if not "%ERRORLEVEL%"=="0" goto fail
 set "STEP=Seed release resources"
 call :seed "%ROOT%\release\README.md" "%OUT%\README.md"
@@ -79,7 +87,7 @@ call :plugin "%~1" "R_patch\Response" "R_patch\response" response.dll response_c
 exit /b %ERRORLEVEL%
 
 :plugin
-set "SOURCE=%ROOT%\PC_Patch\%~2"
+set "SOURCE=%SRC%\PC_Patch\%~2"
 if /I "%~1"=="build" goto build_plugin
 set "DEST=%MON%\%~3"
 if not exist "%DEST%\." (
