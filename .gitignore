@@ -52,3 +52,6 @@ Task
 utils/.dl_sd_manifest.txt
 /release/pcassistant.ini
 /release/preview/
+
+# Windows user-bound Monitor pairing
+**/wireless.dat*
