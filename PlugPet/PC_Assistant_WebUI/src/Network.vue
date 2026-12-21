@@ -229,7 +229,8 @@ async function fetchFirmware() {
     const version = new TextDecoder().decode(data.slice(48,80)).split("\0")[0];
     if (!version.startsWith("ppnet-")) throw Error("固件不支持 OTA");
     file.value = new File([data],release.tag_name+".bin");
-    releaseNote.value = version+" · "+release.tag_name+" · SHA-256 已验证";
+    const number = release.tag_name.replace(/^firmware-(main|pre)-/, "");
+    releaseNote.value = (channel.value === "main" ? "正式版 " : "预览版 ") + number + " · " + version + " · SHA-256 已验证";
   } catch(e) {
     releaseNote.value = String(e)+"。可切换到本地 BIN。";
   } finally { downloading.value=false; }
