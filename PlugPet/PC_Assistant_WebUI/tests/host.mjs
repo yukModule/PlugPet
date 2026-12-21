@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   copyFileSync,
@@ -25,6 +25,7 @@ test(
     mkdirSync(join(root, "PC_Monitor/M_patch/activity"), { recursive: true });
     for (const file of [
       "PlugPetWeb.exe",
+      "Start_WebUI.bat",
       "PlugPetBus.dll",
       "PC_Assistant.html",
       "PC_Monitor/config.json",
@@ -74,6 +75,10 @@ test(
         (await post({ op: "monitor" }, "https://example.com")).status,
         403,
       );
+      const cast = {op: "backgroundCast", action: "status"};
+      assert.equal((await post(cast, "https://example.com")).status, 403);
+      assert.equal((await (await post(cast)).json()).running, false);
+      assert.equal((await post({...cast, action:"start", ip:"invalid"})).status, 400);
       assert.equal((await post({ op: "ports" })).status, 200);
       assert.equal(
         (await post({ op: "parameters", name: "../config" })).status,
@@ -130,6 +135,20 @@ test(
         200,
       );
       assert.deepEqual(JSON.parse(readFileSync(cfg, "utf8")).links, []);
+      const duplicate = spawnSync(join(root, "PlugPetWeb.exe"), [], {
+        windowsHide: true, timeout: 4000, encoding: "utf8",
+        env: { ...process.env, WEBUI_NO_BROWSER: "1", WEBUI_PORT: port },
+      });
+      assert.equal(duplicate.status, 0);
+      assert.match(duplicate.stdout, /already running/);
+      const stopped = once(proc, "exit");
+      const stop = spawnSync("cmd.exe", ["/d", "/c", "Start_WebUI.bat", "--stop"], {
+        cwd: root,
+        windowsHide: true, timeout: 4000,
+      });
+      assert.equal(stop.status, 0);
+      assert.equal((await stopped)[0], 0);
+      await assert.rejects(fetch(origin, { signal: AbortSignal.timeout(1500) }));
     } finally {
       if (proc.exitCode === null) {
         const exit = once(proc, "exit");

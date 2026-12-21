@@ -159,14 +159,97 @@ class Host {
         };
     }
     static void Close() { if(native) detach(); lease=null; }
+    static object Discover() {
+        var devices = new Dictionary<string,string>();
+        using(var udp=new UdpClient(0)) {
+            udp.EnableBroadcast=true;
+            byte[] query=Encoding.ASCII.GetBytes("PlugPet discover v2");
+            udp.Send(query,query.Length,new IPEndPoint(IPAddress.Broadcast,38765));
+            var clock=Stopwatch.StartNew();
+            while(clock.ElapsedMilliseconds<1600 && devices.Count<32) {
+                if(!udp.Client.Poll(50000,SelectMode.SelectRead)) continue;
+                IPEndPoint peer=new IPEndPoint(IPAddress.Any,0);
+                string reply=Encoding.ASCII.GetString(udp.Receive(ref peer));
+                if(peer.Port==38765 && System.Text.RegularExpressions.Regex.IsMatch(reply,@"^PlugPet v2 [0-9A-F]{6}$"))
+                    devices[peer.Address.ToString()]=reply.Substring(11);
+            }
+        }
+        return devices.Select(d=>new {ip=d.Key,id=d.Value}).ToArray();
+    }
+
+    static volatile string flashState = "";
+    static void ValidateFirmware(byte[] data) {
+        Require(data.Length>=256 &&
+                data[0]==0xe9 && data[12]==9 && data[13]==0 && data[23]==1 &&
+                Encoding.ASCII.GetString(data,48,6)=="ppnet-" &&
+                Encoding.ASCII.GetString(data,80,13)=="esp_desk_sys\0",
+                "请选择 PlugPet ESP32-S3 的 ppnet 应用 firmware.bin");
+        using(var sha=SHA256.Create())
+            Require(sha.ComputeHash(data,0,data.Length-32).SequenceEqual(data.Skip(data.Length-32)),
+                    "固件校验失败，请重新获取 BIN");
+    }
+    static object Flash(HttpListenerRequest req) {
+        string port=req.QueryString["port"];
+        Require(flashState!="running" && lease==null,"请先断开串口或等待烧录结束");
+        byte[] data;
+        using(var reader=new BinaryReader(req.InputStream)) {
+            data=reader.ReadBytes((int)req.ContentLength64);
+        }
+        Require(data.Length==req.ContentLength64,"文件传输不完整");
+        ValidateFirmware(data);
+        Require(native && port!=null && System.Text.RegularExpressions.Regex.IsMatch(port,@"^COM[1-9][0-9]{0,4}$")
+            && SerialPort.GetPortNames().Contains(port),"未找到所选串口");
+        Require(active(port)==0,"请退出 PC_Monitor 并释放串口");
+        string tool=Path.Combine(root,"PlugPetFlash.exe");
+        Require(File.Exists(tool),"缺少 PlugPetFlash.exe，请完整解压发布包");
+        flashState="running";
+        new System.Threading.Thread(()=>{
+            string work=Path.Combine(Path.GetTempPath(),"PlugPet-"+Guid.NewGuid().ToString("N"));
+            try {
+                string fw=Directory.CreateDirectory(Path.Combine(work,"ESP_Firmware")).FullName;
+                string bin=Path.Combine(work,"PlugPetFlash.exe");
+                File.Copy(tool,bin);
+                File.WriteAllBytes(Path.Combine(fw,"firmware.bin"),data);
+                using(var child=Process.Start(new ProcessStartInfo(bin,port){WorkingDirectory=work,UseShellExecute=true})) {
+                    child.WaitForExit();
+                    flashState=child.ExitCode==0?"ok":"烧录失败，请释放串口并按 BOOT + RESET 后重试";
+                }
+            } catch(Exception e) { flashState="无法烧录："+e.Message; }
+            finally {
+                try { Directory.Delete(work,true); } catch(Exception e) { Console.WriteLine(e.Message); }
+            }
+        }).Start();
+        return new {state=flashState};
+    }
     static object Api(Map b) {
         string op=(string)b["op"];
+        if(op=="backgroundCast")return BackgroundCast.Api(b);
+        if(op=="wifiProfile") {
+            string path=Path.Combine(dir,"wireless.dat");
+            if(b.ContainsKey("enable")) {
+                if((bool)b["enable"]) {
+                    IPAddress ip;
+                    Require(IPAddress.TryParse((string)b["ip"],out ip) && ip.AddressFamily==AddressFamily.InterNetwork,"请输入 IPv4 地址");
+                    string hex=(string)b["key"];
+                    Require(System.Text.RegularExpressions.Regex.IsMatch(hex,@"^[a-f0-9]{64}$"),"请重新 USB 配对");
+                    byte[] raw=ip.GetAddressBytes().Concat(Enumerable.Range(0,32).Select(i=>Convert.ToByte(hex.Substring(i*2,2),16))).ToArray();
+                    byte[] protectedBytes=ProtectedData.Protect(raw,null,DataProtectionScope.CurrentUser);
+                    string temp=path+"."+Guid.NewGuid().ToString("N");
+                    File.WriteAllBytes(temp,protectedBytes);
+                    if(File.Exists(path)) File.Replace(temp,path,null); else File.Move(temp,path);
+                } else File.Delete(path);
+            }
+            return new {enabled=File.Exists(path)};
+        }
+        if(op=="discover") return Discover();
         if(op=="parameters" || op=="update") return Parameters(b,op=="update");
         if(new[]{"monitor","start","stop","save","reload"}.Contains(op)) return MonitorApi(b,op);
         Require(native,"共享串口组件不可用");
         var names=(op=="ports"||op=="open")?SerialPort.GetPortNames().Where(n=>System.Text.RegularExpressions.Regex.IsMatch(n,@"^COM[0-9]{1,5}$")).ToArray():null;
         if(op=="ports") return new {ports=names.Select(n=>new {name=n,shared=active(n)!=0})};
+        if(op=="flashStatus") return new {state=flashState};
         if(op=="open") {
+            Require(flashState!="running","有线烧录中，请稍后连接");
             Require(lease==null,"另一个页面正在使用串口");
             string port=(string)b["port"];
             Require(names.Contains(port) && attach(port)!=0,"无法打开串口，请关闭旧版上位机");
@@ -192,14 +275,16 @@ class Host {
             res.Headers["X-Frame-Options"]="DENY";
             res.Headers["X-Content-Type-Options"]="nosniff";
             byte[] payload=page;
-            if(req.Url.AbsolutePath=="/bridge") {
+            bool flash=req.Url.AbsolutePath=="/flash";
+            if(flash || req.Url.AbsolutePath=="/bridge") {
                 if(!IPAddress.IsLoopback(req.RemoteEndPoint.Address) ||
                    "http://"+req.UserHostName!=origin || req.Headers["Origin"]!=origin ||
                    req.HttpMethod!="POST" || req.Headers["X-PlugPet"]!="1" ||
-                   req.ContentLength64<1 || req.ContentLength64>65536) {res.StatusCode=403;return;}
+                   req.ContentLength64<1 || req.ContentLength64>(flash?0x1f0000:65536)) {res.StatusCode=403;return;}
                 res.ContentType="application/json; charset=utf-8";
                 try {
-                    using(var r=new StreamReader(req.InputStream,utf))
+                    if(flash) payload=utf.GetBytes(json.Serialize(Flash(req)));
+                    else using(var r=new StreamReader(req.InputStream,utf))
                         payload=utf.GetBytes(json.Serialize(Api((Map)json.DeserializeObject(r.ReadToEnd()))));
                 } catch(Exception e) {res.StatusCode=400;payload=utf.GetBytes(json.Serialize(new {error=e.Message}));}
             } else {
@@ -211,31 +296,69 @@ class Host {
             if(req.HttpMethod!="HEAD") res.OutputStream.Write(payload,0,payload.Length);
         }
     }
-    static int Main() {
+    static int Main(string[] args) {
         try {
             int port=int.Parse(Environment.GetEnvironmentVariable("WEBUI_PORT")??"8765");
             string host=Environment.GetEnvironmentVariable("WEBUI_HOST")??"127.0.0.1";
             Require(port>0 && port<=65535 && (host=="127.0.0.1" || host=="0.0.0.0"),"Invalid WEBUI_HOST or WEBUI_PORT");
             origin="http://127.0.0.1:"+port;
+            string id;
+            using(var sha=SHA256.Create())
+                id="PlugPet.Web."+BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(root.ToUpperInvariant()))).Replace("-","");
+            bool created;
+            using(var stop=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,id,out created)) {
+            if(args.Length==1 && args[0]=="--stop") {
+                if(created) { Console.WriteLine("No WebUI running from this directory."); return 0; }
+                stop.Set();
+                Console.WriteLine("Stopping PlugPet WebUI and releasing serial port.");
+                return 0;
+            }
+            if(!created) {
+                Console.WriteLine("WebUI already running from this folder. Close the original server window before changing ports.");
+                if(String.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBUI_NO_BROWSER"))) Process.Start(origin+"/");
+                return 0;
+            }
             byte[] page=File.ReadAllBytes(Path.Combine(root,"PC_Assistant.html"));
             try {detach();native=true;}catch(Exception e){Console.WriteLine(e.Message);}
             using(var server=new HttpListener()) {
                 server.Prefixes.Add(host=="0.0.0.0"?"http://+:"+port+"/":origin+"/");
-                server.Start();
-                Console.WriteLine("PlugPet WebUI: "+origin+"/ (close window to stop)");
-                if(host=="0.0.0.0") foreach(var ip in Dns.GetHostAddresses(Dns.GetHostName()))
-                    if(ip.AddressFamily==AddressFamily.InterNetwork)Console.WriteLine("LAN editor: http://"+ip+":"+port+"/");
-                if(String.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBUI_NO_BROWSER")))
-                    try {Process.Start(origin+"/");}catch(Exception e){Console.WriteLine(e.Message);}
-                while(server.IsListening) {
-                    var task=server.GetContextAsync();
-                    while(lease!=null && !task.Wait(5000))
-                        if((DateTime.UtcNow-last).TotalSeconds>90) Close();
-                    try {Serve(task.Result,page);} catch(HttpListenerException) {} catch(IOException) {}
+                try { server.Start(); }
+                catch(HttpListenerException ex) {
+                    if(ex.ErrorCode!=5 || host!="0.0.0.0") throw;
+                    Console.WriteLine("LAN access denied. Retrying local access only.");
+                    return RunLocal(page,stop);
                 }
+                return Listen(server,stop,page,host,port);
             }
-            return 0;
+            }
         } catch(Exception e) {Console.Error.WriteLine(e.Message);return 1;}
-        finally {Close();}
+        finally {BackgroundCast.Stop();Close();}
+    }
+    static int RunLocal(byte[] page,System.Threading.EventWaitHandle stop) {
+        using(var server=new HttpListener()) {
+            server.Prefixes.Add(origin+"/");
+            server.Start();
+            return Listen(server,stop,page,"127.0.0.1",new Uri(origin).Port);
+        }
+    }
+    static int Listen(HttpListener server,System.Threading.EventWaitHandle stop,byte[] page,string host,int port) {
+        Console.WriteLine("PlugPet WebUI: "+origin+"/");
+        Console.WriteLine("Keep this window open. Press Enter here or close this window to stop WebUI.");
+        bool interactive=Environment.UserInteractive && !Console.IsInputRedirected;
+        if(host=="0.0.0.0") foreach(var ip in Dns.GetHostAddresses(Dns.GetHostName()))
+            if(ip.AddressFamily==AddressFamily.InterNetwork)Console.WriteLine("LAN editor: http://"+ip+":"+port+"/");
+        if(String.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBUI_NO_BROWSER")))
+            try {Process.Start(origin+"/");}catch(Exception e){Console.WriteLine(e.Message);}
+        while(server.IsListening) {
+            var task=server.GetContextAsync();
+            while(!task.Wait(500)) {
+                if(interactive && Console.KeyAvailable && Console.ReadKey(true).Key==ConsoleKey.Enter) return 0;
+                if(stop.WaitOne(0)) return 0;
+                if(lease!=null && (DateTime.UtcNow-last).TotalSeconds>90) Close();
+            }
+            if(stop.WaitOne(0)) return 0;
+            try {Serve(task.Result,page);} catch(HttpListenerException) {} catch(IOException) {}
+        }
+        return 0;
     }
 }

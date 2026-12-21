@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="148mm" height="105mm" viewBox="0 0 148 105">
-  <title>PlugPet | Touch24 铜箔定位与 1:1 裁切模板</title>
+  <title>PlugPet | 0° / 13° 铜箔定位与 1:1 裁切模板</title>
   <style>
     text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#142d3b;font-size:3px}
     .head{font-size:5px;font-weight:bold}.sub{font-size:2.5px;fill:#466576}
@@ -9,7 +9,7 @@
   </style>
   <rect width="148" height="105" fill="white"/>
   <text x="8" y="11" class="head">PlugPet   /   铜箔触摸区</text>
-  <text x="140" y="11" class="sub" text-anchor="end">TOUCH24　·　0° / 13°　·　mm</text>
+  <text x="140" y="11" class="sub" text-anchor="end">0° / 13°　·　mm</text>
   <path d="M8 15H140" class="thin"/>
   <text x="8" y="22" class="bold">顶部向下看　·　未装 PCB</text>
   <g transform="translate(36 50)">

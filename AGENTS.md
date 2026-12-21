@@ -25,13 +25,13 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 | --- | --- |
 | `PlugPet/PC_Assistant_WebUI/` | 使用 Node.js 24。首次安装运行 `npm ci`，开发用 `npm run dev`，测试用 `npm test`，类型检查和打包用 `npm run build` |
 | `PlugPet/PC_Assistant_WebUI/` | `build_host.bat` 用 x64 MinGW-w64 和 .NET Framework 4.x 编译器构建 `PlugPetBus.dll`、`PlugPetWeb.exe`。Windows 的 `tests/host.mjs` 会从根目录的 `release/` 复制宿主、HTML 和插件配置，先确保这些产物已更新 |
-| 根目录 | `build_release.bat` 使用 CMake、MinGW-w64 和 GNU Make 构建五个插件、Monitor、原生助手和 WebUI 宿主。可传入独立输出目录。已有监控配置、插件参数及 `sdcard/` 会保留 |
+| 根目录 | `build_release.bat` 使用 MinGW-w64、GNU Make 和 .NET Framework 编译器构建五个插件、Monitor 和 WebUI 宿主。可传入独立输出目录。已有监控配置、插件参数及 `sdcard/` 会保留 |
 | `PlugPet/PC_Monitor/` 或单个插件源码目录 | `make SHELL=cmd.exe`，若安装的是 MinGW Make 则用 `mingw32-make SHELL=cmd.exe` |
 | `release/PC_Monitor/` | `PC_Monitor.exe --selftest` 检查按键，`PC_Monitor.exe --plugin-selftest` 离线检查插件。调试日志用 `--console` |
 | `PlugPet/PC_Assistant/` | `build.bat` 构建旧版助手。维护 LCUI 时保留本地的文本选区、鼠标离窗和重绘修复 |
 | `PlugPet/ESP_drive/` | PlatformIO 用 `pio run -e esp32s3_n16r8`。原生 ESP-IDF 在已初始化的命令提示符中运行 `build.bat`，环境检查见 `idf-run.bat`。修改 `sdkconfig.defaults` 后核对实际生效的 `sdkconfig` |
 
-**发布顺序**：前端改动先在 WebUI 目录执行 `npm run build`，再按需运行根目录 [build_release.bat](build_release.bat)。前者通过 `publish.mjs` 更新两个目录下的 `PC_Assistant.html`，后者只复制现有 HTML。直接改生成的 HTML 会在下次构建时丢失。固件独立构建，`release\DL_FW.bat --stage` 只整理固件镜像。
+**发布顺序**：前端改动先在 WebUI 目录执行 `npm run build`，再按需运行根目录 [build_release.bat](build_release.bat)。前者通过 `publish.mjs` 更新两个目录下的 `PC_Assistant.html`，后者只复制现有 HTML。直接改生成的 HTML 会在下次构建时丢失。固件独立构建，`release\PlugPetFlash.exe --stage` 只整理固件镜像。
 
 ## 上位机与插件
 
@@ -60,6 +60,6 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 
 ## 联调与交付
 
-1. 固件联调前用 `pio device list` 核对实际端口。烧录前断开上位机并退出 Monitor，保留用户的 `Tools/UartAssist.exe`。原生构建可用 `PlugPet\ESP_drive\flash.bat COM7`，发布包用 `release\DL_FW.bat COM7`，将示例端口换成目标端口。
+1. 固件联调前用 `pio device list` 核对实际端口。烧录前断开上位机并退出 Monitor，保留用户的 `Tools/UartAssist.exe`。原生构建可用 `PlugPet\ESP_drive\flash.bat COM7`，发布包用 `release\PlugPetFlash.exe COM7`，将示例端口换成目标端口。
 2. 真机按 [项目检查](document/项目检查.md) 验收。确认 TF 卡挂载、握手和触摸读数，再用 `sa:list` 核对帧数，播放有效编号，检查界面、触摸及打字后恢复待机的行为。
 3. 改动跨端协议时同步核对固件解析、WebUI、原生助手与相关插件。区分已执行的离线测试和实机验证，列出未验证的硬件行为。维护 Windows 批处理时保留既有 ASCII 和 CRLF 格式。

@@ -1,6 +1,14 @@
 # PlugPet Windows 发布目录
 
-板子已有固件时，双击 [Start_WebUI.bat](Start_WebUI.bat)。全新开发板先完成「烧录 ESP32-S3 固件」。更新发布包时同时替换下面四个 WebUI 文件，保留自己的端口设置、TF 卡内容与插件配置。
+## 启动和退出
+
+想临时播放视频？升级到 ppnet-3.1 后，在「网络与系统」无线连接，再打开「无线投屏」。选择「选择视频并后台播放」后可以关闭浏览器，保留服务窗口。详见[操作步骤](NETWORK.md)。
+
+解压整个 release 目录后双击 `Start_WebUI.bat`，无需安装 Node.js、Python 或编译工具。宿主使用 Windows x64 的 .NET Framework 4.x。局域网监听权限不足时尝试仅本机访问。关闭浏览器标签页后服务仍运行，在启动窗口按回车或关闭该窗口即可退出服务。找不到窗口时，在本目录运行 `Start_WebUI.bat --stop`。更新旧版前请先关闭旧服务窗口。
+
+Windows 10/11 x64 双击 **PlugPetFlash.exe**，选择正式固件、TF 卡诊断或空卡座测试，选择串口并输入 Y 确认。程序自带运行环境，电脑需要能识别 USB 串口。源码编译仍需开发工具。
+
+板子已有固件时，双击 [Start_WebUI.bat](Start_WebUI.bat)。全新开发板先完成「烧录 ESP32-S3 固件」。更新发布包时同时替换WebUI 文件和启动脚本，保留自己的端口设置、TF 卡内容与插件配置。
 
 ```
 release/
@@ -8,17 +16,12 @@ release/
   PlugPetWeb.exe        Windows x64 本地服务
   PlugPetBus.dll        与 PC_Monitor 共享串口
   PC_Assistant.html     可离线打开的编辑器
-  DL_FW.bat             免 ESP-IDF 烧录 ESP32-S3 固件
-  ESP_Firmware/         预编译固件与独立烧录工具
-    bootloader.bin      0x0
-    partition-table.bin 0x8000
-    firmware.bin        0x10000
-    tools/              esptool / pyserial / intelhex 与镜像整理脚本
-  PC_Assistant.exe      由 PC_Assistant\build.bat 生成并复制
+  PlugPetFlash.exe      独立 USB 烧录与诊断工具
+  ESP_Firmware/
+    firmware.bin        正式应用，供 OTA 和 USB 烧录使用
+    TF_GPIO.md          空卡座测试说明
   PC_Monitor/           插件宿主（托盘常驻）、配置和五个 DLL
-  pcassistant.ini       上次文件选择目录（自动生成，可删除）
   sdcard/               工具读写的工作副本（config.txt + anim/img/ui/fonts/sys）
-  preview/              运行时把 .espimg 转成的 BMP 预览缓存（可随时清空）
 ```
 
 运行根目录的 `build_release.bat` 可重新构建。传入输出目录可生成独立的发布副本，
@@ -27,23 +30,19 @@ release/
 
 ## 烧录 ESP32-S3 固件
 
-`DL_FW.bat` 从 `ESP_Firmware\` 读取 bootloader、分区表和应用镜像并烧录，
-不需要 ESP-IDF 或 PlatformIO。脚本使用随包的 esptool，只需本机装有
-**Python 3.7 或更新版本**（PATH 中的 `py` 或 `python`）。
+双击 `PlugPetFlash.exe`，选择 1 正式固件、2 TF 卡诊断或 3 [空卡座测试](ESP_Firmware/TF_GPIO.md)。单独复制 EXE 时使用内置镜像。发布目录中的正式应用读取自 `ESP_Firmware/firmware.bin`，引导程序、分区表和诊断镜像已内置。请使用全新目录解压，避免混用旧版镜像。请先退出占用串口的程序。完整刷写会重置 OTA 槽位，保留 TF 卡和 petdata。诊断结束后请刷回正式固件。
 
 ```bat
-DL_FW.bat                 :: 默认 COM6、460800
-DL_FW.bat COM7            :: 指定串口
-DL_FW.bat COM7 115200     :: 指定串口和波特率（连接不稳时降低）
-DL_FW.bat --stage         :: 只刷新 ESP_Firmware，不烧录
+PlugPetFlash.exe                 :: 选择模式和串口，默认 460800
+PlugPetFlash.exe --check  :: 离线自检，不写入设备
+PlugPetFlash.exe COM7            :: 指定串口，直接烧录
+PlugPetFlash.exe COM7 115200     :: 指定串口和波特率（连接不稳时降低）
+PlugPetFlash.exe --stage  :: 开发者从本地构建更新应用、引导和分区镜像，不烧录
 ```
 
-- 在源码仓库里运行时，脚本会优先把 `PlugPet\ESP_drive\build`（ESP-IDF）或
-  `PlugPet\ESP_drive\.pio\build\esp32s3_n16r8`（PlatformIO）的最新产物整理成
-  `ESP_Firmware` 里的固定文件名再烧录；发布副本没有构建目录时直接使用随包镜像。
-- 烧录写入 `0x0` 的 bootloader、`0x8000` 的分区表和 `0x10000` 的应用，
-  不会擦除 `0x400000` 起的 `petdata` 资源分区。
-- 烧录前关闭占用该串口的串口助手、监视器或 PC_Assistant 串口连接。
+- 默认使用随包镜像。仅 `--stage` 从构建目录刷新镜像。详见 [Wi-Fi 配网与 OTA](NETWORK.md)。
+- 完整刷写会更新引导程序、分区表、应用和 OTA 槽位记录，恢复从 ota_0 启动，不会擦除 `0x400000` 起的 `petdata` 资源分区。
+- 烧录前关闭占用该串口的串口助手、监视器或 WebUI 串口连接。
 - 烧录完成后开发板自动复位。首次使用时，按下方步骤准备 TF 卡。
 
 ## WebUI 快速上手
@@ -58,25 +57,9 @@ DL_FW.bat --stage         :: 只刷新 ESP_Firmware，不烧录
 
 升级本版固件后，连接设备并打开「导出」。首次使用「自动分配空闲编号」，后续点「读取界面列表」选择已有 webN。点击「增量写入」并保留下载的备份。写入后点击「显示」，再从工作区回读最新配置。若提示缺图，先将图片包解压合并到卡根目录，外部图片自行复制。旧固件仍可用读卡器导出 TF 卡资源包。
 
-## 兼容入口 · 旧版上位机
+## 插件管理
 
-1. 打开 `PC_Assistant.exe`，在「工作区」点击「加载配置」。使用示例动画可直接跳到第 3 步。
-2. 在「动画助手 → 动画制作」导入 GIF，调整画幅和帧间隔。点击「本地播放」确认效果，再点「导出到工作区」。上位机会生成 `.espimg` 帧，并把动画编号写入 `config.txt`。
-3. 点击「打开资源目录」，用读卡器把目录里的全部内容复制到 FAT32 TF 卡根目录。卡根目录应直接包含 `config.txt`、`anim/`、`ui/` 和 `fonts/`。
-4. 安全弹出 TF 卡，给 ESP32 断电，插卡后开机。在「设备」页点击「连接」和「查询动画」，核对设备上的动画编号。
-5. 在「动画助手 → 动画预览」选中同一编号，点击「播放到设备」。上位机通过 UART 发送 `sa:编号`，ESP32 从卡上读取动画帧。
-
-**换电脑恢复配置**：先连接 ESP32，在「设备」或「触摸事件」点击「读取设备配置」。没有本地工作区时可直接从「设备」进入。校验通过后确认替换，程序会备份已有文件到 `sdcard/config.txt.*.bak` 并重新加载。未保存的编辑会丢失，请提前保存。只读取设备当前挂载的 `config.txt`（最多 64 KiB），不会写卡。预览用的图片、动画帧、字体及独立界面文件请另从 TF 卡复制。需要支持 `cfg:read` 的固件，旧版可用读卡器将卡根目录的配置复制回本地。
-
-只改配置时，使用配套固件可点击「设备 → 发送配置」覆盖 TF 卡上的 `config.txt`。如果设备未确认，请从当前源码构建并烧录固件，或通过读卡器复制配置后重启。
-
-### 旧版监控助手
-
-要设置打字时播放动画、停止输入后恢复待机，在「监控助手」中选择「通用响应」。设置激活、停止输入和退出动作，保存响应后，将活动监控的输出口连接到通用响应的打字输入口。
-
-在上位机的 **监控助手** 配置行为识别（M）和响应（R）插件及其绑定。
-
-同时更新 `PC_Assistant.exe` 和 `PC_Monitor/PC_Monitor.exe`，在同一 Windows 会话、同一账户和相同权限下运行。先启动任意一方并连接 ESP32，再启动另一方，自动扫描优先尝试已共享的端口。上位机「设备」页显示「与 Monitor 共享」。任一方退出，另一方仍可通信。烧录或使用第三方串口工具前，请断开上位机并从托盘退出 Monitor。
+在 WebUI 左侧打开「插件管理」，配置 M/R 插件、参数和连线。关闭 WebUI 后，Monitor 可独立运行。
 
 需要常驻监控时，双击 `PC_Monitor\PC_Monitor.exe`：不弹控制台，只在通知区域
 （任务栏隐藏区）显示与 `PC_Assistant` 相同的小图标。右键该图标只有
@@ -92,3 +75,7 @@ utils\UI_scan.bat COM7 0 6 -IntervalMs 1000 -NoPause
 ```
 
 > 工具的“重置配置”会删除本目录的 `sdcard\` 并重建基础模板，请确认无重要文件。
+
+## WebUI 有线烧录
+
+运行 Start_WebUI.bat，在本机 127.0.0.1 打开「网络与系统 → 有线烧录」。退出占用串口的 PC_Monitor，断开 WebUI 连接，选择 COM 口和 ESP_Firmware/firmware.bin，确认后保持供电。仅支持 ESP32-S3 的 PlugPet ppnet 应用镜像。工具使用内置引导与分区表，重置 OTA 启动槽，不替换发布目录中的文件。若卡在 Connecting，按住 BOOT，点按 RESET，松开 BOOT。
