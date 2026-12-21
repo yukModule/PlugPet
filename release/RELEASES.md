@@ -19,7 +19,7 @@ GitHub 自动生成的 Source code 是源码。更新前备份自定义配置和
 
 ## 维护发布
 
-1. 从 pre 的目标提交创建 firmware-pre-261201，勾选 Pre-release，上传 firmware.bin。后续批次替换末尾编号。
+1. 预览版与正式版相同时只发布正式版。261201 两个通道共用同一份固件。仅在预览版有独立更新时，从 pre 的目标提交创建 firmware-pre-261201，勾选 Pre-release，上传 firmware.bin。后续批次替换末尾编号。
 2. 验证后合并到 main，从合并提交创建 firmware-main-261201，设为正式版和 Latest。将同一提交的 release 目录压缩为 PlugPet-Windows-x64-261201.zip，并在同一条 Release 上传 ZIP 和 firmware.bin。
 3. BIN 附件保留固定文件名，内容必须与标签下 release/ESP_Firmware/firmware.bin 完全一致。记录两份附件的 SHA-256。
 4. 在 WebUI 的「网络与系统 → 无线升级」分别选择正式版和预览版，点击「获取最新固件」，检查编号和校验结果。详见[网络说明](NETWORK.md)。

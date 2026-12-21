@@ -211,9 +211,12 @@ async function fetchFirmware() {
     type Release = { tag_name:string; draft:boolean; prerelease:boolean; published_at:string;
       assets:{name:string; size:number; digest:string}[] };
     const releases: Release[] = await response.json();
-    const release = releases.filter(r => !r.draft && r.prerelease === (channel.value==="pre") &&
-      r.tag_name.startsWith("firmware-"+channel.value+"-") && /^[a-zA-Z0-9._-]+$/.test(r.tag_name))
+    const latest = (branch: string) => releases.filter(r => !r.draft && r.prerelease === (branch==="pre") &&
+      r.tag_name.startsWith("firmware-"+branch+"-") && /^[a-zA-Z0-9._-]+$/.test(r.tag_name))
       .sort((a,b)=>b.published_at.localeCompare(a.published_at))[0];
+    const stable = latest("main");
+    const preview = channel.value === "pre" ? latest("pre") : undefined;
+    const release = preview && (!stable || preview.published_at > stable.published_at) ? preview : stable;
     if (!release) throw Error("该通道暂无固件");
     const asset = release.assets.find(a=>a.name==="firmware.bin");
     if (!asset || asset.size>0x1f0000 || !asset.digest?.startsWith("sha256:"))
@@ -230,7 +233,7 @@ async function fetchFirmware() {
     if (!version.startsWith("ppnet-")) throw Error("固件不支持 OTA");
     file.value = new File([data],release.tag_name+".bin");
     const number = release.tag_name.replace(/^firmware-(main|pre)-/, "");
-    releaseNote.value = (channel.value === "main" ? "正式版 " : "预览版 ") + number + " · " + version + " · SHA-256 已验证";
+    releaseNote.value = (channel.value === "main" ? "正式版 " : release === stable ? "预览版与正式版相同 " : "预览版 ") + number + " · " + version + " · SHA-256 已验证";
   } catch(e) {
     releaseNote.value = String(e)+"。可切换到本地 BIN。";
   } finally { downloading.value=false; }
