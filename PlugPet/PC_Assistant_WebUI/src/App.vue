@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import appIcon from "../../PC_Assistant/app/plugpet.ico?inline";
+import { onMounted } from "vue";
+import { initUpdate, available, version as webVersion } from "./webUpdate";
+onMounted(initUpdate);
 import Network from "./Network.vue";
-import { Wifi } from "lucide-vue-next";
+import Cast from "./Cast.vue";
+import { PanelLeft, MonitorPlay, Wifi } from "lucide-vue-next";
 import { ref, computed, watch, nextTick, onUnmounted } from "vue";
 import {
   Grid2X2,
@@ -66,7 +70,7 @@ import { Search, GripVertical, AlertCircle } from "lucide-vue-next";
 import JSZip from "jszip";
 import Workspace from "./Workspace.vue";
 import PluginManager from "./Monitor.vue";
-import { bridge, localHost, sharedPort, type Port } from "./bridge";
+import { bridge, localHost, wirelessPort, sharedPort, type Port } from "./bridge";
 import { assetPaths, convert, pack, toPreview, type Assets } from "./assets";
 import {
   bindings,
@@ -669,11 +673,18 @@ function menuKey(e: KeyboardEvent) {
 const manager = ref<InstanceType<typeof PluginManager>>();
 const network = ref<InstanceType<typeof Network>>();
 const ntpActive = ref(false);
+const collapsed = ref(false);
+try { collapsed.value = localStorage.getItem("plugpet.compact") === "1"; } catch {}
+watch(collapsed, value => {
+  try { localStorage.setItem("plugpet.compact",value ? "1" : "0"); } catch {}
+  nextTick(boundPan);
+});
 const destinations = [
   { key: "", label: "画布设计", icon: PanelsTopLeft },
   { key: "工作区", label: "工作区", icon: Layers },
   { key: "插件管理", label: "插件管理", icon: Puzzle },
   { key: "网络与系统", label: "网络与系统", icon: Wifi },
+  { key: "无线投屏", label: "无线投屏", icon: MonitorPlay },
   { key: "设备串口", label: "串口终端", icon: Terminal },
 ];
 const toolPage = computed(() =>
@@ -714,7 +725,7 @@ const keys = ref(restore()),
   hand = ref(false),
   panning = ref(false);
 try {
-  dark.value = localStorage.getItem("plugpet.theme") === "dark";
+  dark.value = localStorage.getItem("plugpet.theme") !== "light";
 } catch {}
 watch(
   dark,
@@ -1555,22 +1566,22 @@ async function send(s: string) {
     writer.releaseLock();
   }
 }
-async function connect(com = "") {
+async function connect(com = "", ip = "") {
   if (busy.value) return;
   if (connected.value) {
     await reader.cancel();
     return;
   }
   const serial = (navigator as any).serial;
-  if (!com && !serial)
+  if (!ip && !com && !serial)
     return toast("请在支持 Web Serial 的 Chrome 或 Edge 中打开");
   busy.value = true;
   try {
-    port = com ? await sharedPort(com) : await serial.requestPort();
-    shared.value = com;
+    port = ip ? await wirelessPort(ip) : com ? await sharedPort(com) : await serial.requestPort();
+    shared.value = ip ? "Wi-Fi " + ip : com;
     identified.value = false;
     reportBoot.value = "";
-    if (!com) await port.open({ baudRate: 115200 });
+    if (!com && !ip) await port.open({ baudRate: 115200 });
     reader = port.readable.getReader();
     connected.value = true;
     clockStatus.value = "等待设备应答";
@@ -1592,8 +1603,9 @@ async function connect(com = "") {
       parts.forEach(log);
     }
   } catch (err) {
-    toast(err);
+    toast(ip && err instanceof TypeError ? "无法连接设备，请检查 IP、局域网访问权限和固件版本" : err);
   } finally {
+    busy.value = true;
     connected.value = false;
     ntpActive.value = false;
     clearInterval(clockTimer);
@@ -1611,7 +1623,8 @@ async function connect(com = "") {
 }
 </script>
 <template>
-  <header>
+  <header class="topbar">
+    <button class="fold" :aria-expanded="!collapsed" :title="collapsed ? '展开导航' : '收起导航'" @click="collapsed = !collapsed"><PanelLeft /></button>
     <b class="brand"
       ><img :src="appIcon" width="34" height="34" alt="" /> PlugPet</b
     >
@@ -1701,24 +1714,29 @@ async function connect(com = "") {
       </button>
     </template>
   </header>
-  <div class="studioFrame">
+  <div class="studioFrame" :class="{collapsed}">
     <div class="destinations" role="navigation" aria-label="主导航">
-      <button
-        v-for="d in destinations"
-        :key="d.key"
+      <button class="deviceTile" :disabled="transfer" :title="connected ? '当前连接 · ' + (shared || 'Web Serial') : '连接设备'" @click="navigate('设备串口')">
+        <span class="miniDisplay"><span></span></span>
+        <span class="deviceText">ESP32-S3<small :class="{online:connected}">{{connected ? shared || 'Web Serial' : '未连接'}}</small></span>
+      </button>
+      <template v-for="(d, index) in destinations" :key="d.key">
+      <span v-if="index===0 || index===3" class="groupName">{{index===0?'设计与配置':'设备与连接'}}</span>
+      <button class="route" :title="d.label"
         :aria-label="d.label"
         :aria-current="(toolPage?.key ?? '') === d.key ? 'page' : undefined"
         :disabled="transfer"
         @click="navigate(d.key)"
       >
-        <component :is="d.icon" />{{ d.label }}
+        <component :is="d.icon" /><span>{{ d.label }}</span>
         <i
-          v-if="d.key === '插件管理' && manager?.unsaved"
-          title="有未保存的插件设置"
+          v-if="(d.key === '插件管理' && manager?.unsaved) || (d.key === '网络与系统' && available)"
+          :title="d.key === '插件管理' ? '有未保存的插件设置' : 'WebUI 有更新'"
         ></i>
       </button>
+      </template>
       <div class="grow"></div>
-      <div class="boardMark"><Cpu /><span>ESP32-S3</span></div>
+      <button class="boardMark" title="检查 WebUI 更新" :disabled="transfer" @click="navigate('网络与系统'); nextTick(() => network?.jump('web'))"><Cpu /><span>WebUI · {{ webVersion }}</span></button>
     </div>
     <main v-show="!toolPage">
       <aside>
@@ -2352,7 +2370,8 @@ async function connect(com = "") {
         <p>本机连接支持 M/R 连线、参数编辑和托盘控制。</p>
       </div>
     </div>
-    <Network ref="network" v-show="panel === '网络与系统'" :visible="panel === '网络与系统'"
+    <Cast v-if="panel === '无线投屏'" :ip="shared.startsWith('Wi-Fi ') ? shared.slice(6) : ''" @network="navigate('网络与系统'); nextTick(() => network?.jump('connect'))" />
+    <Network :wireless="shared.startsWith('Wi-Fi ')" :busy="busy" @wireless="connect('', $event)" @disconnect="connect()" ref="network" v-show="panel === '网络与系统'" :visible="panel === '网络与系统'"
       :connected="connected" :send="send" @connect="requestConnection" />
     <div v-if="panel === '设备串口'" class="modal toolPage serialPage">
       <div class="portCard">
@@ -2382,7 +2401,7 @@ async function connect(com = "") {
           </p>
         </template>
         <p v-if="connected">
-          {{ shared ? "本机桥接 · " + shared : "Web Serial" }} ·
+          {{ shared.startsWith("Wi-Fi ") ? shared : shared ? "本机桥接 · " + shared : "Web Serial" }} ·
           {{ identified ? "ESP32 已应答" : "等待 bk:esp" }}
         </p>
         <button v-if="connected && !ntpActive" :disabled="syncing || transfer" @click="syncClock">
@@ -2390,7 +2409,7 @@ async function connect(com = "") {
         </button>
         <p v-if="connected">{{ clockStatus }} · 连接后自动校时，每 30 分钟同步</p>
         <button class="outline" :disabled="busy" @click="connect()">
-          {{ connected ? "断开串口" : "Web Serial 直连" }} · 115200
+          {{ shared.startsWith('Wi-Fi ') ? "断开无线" : connected ? "断开串口" : "Web Serial 直连 · 115200" }}
         </button>
         <p v-if="!connected">
           Web Serial 直连需要独占端口。仅直连时需退出 Monitor。

@@ -157,6 +157,12 @@ static const char *TAG = "sys";
 #define SYS_NAME_MAX          32
 #define SYS_DIR_MAX           96
 #define SYS_PATH_MAX          160
+static void protocol_write(const char *data, size_t len)
+{
+    network_output(data,len);
+    uart_write_bytes(UART_INPUT_PORT,data,len);
+}
+
 #define SYS_LINE_MAX          256
 #define IMG_HEADER_SIZE       32
 #define SYS_CMD_QUEUE_LEN     16
@@ -1228,16 +1234,44 @@ static void ui_tick_cb(void *arg)
     lv_tick_inc(5);
 }
 
+static int displayed_angle, displayed_mirror;
+static void display_pixels(const uint16_t *pixels)
+{
+    // Snapshot once per frame. Rotate the final image, including wireless video.
+    const int angle = network_rotation();
+    const int mirror = network_mirror();
+    const bool flip_x = (angle == 180 || angle == 90) ^ !!(mirror & 1);
+    const bool flip_y = (angle == 180 || angle == 270) ^ !!(mirror & 2);
+    const int n = LCD_H_RES;
+    for (int y = 0; y < LCD_V_RES; y += LCD_DMA_ROWS) {
+        int rows = LCD_V_RES - y < LCD_DMA_ROWS ? LCD_V_RES - y : LCD_DMA_ROWS;
+        if (angle == 0 || angle == 180) {
+            for (int r=0; r<rows; ++r) {
+                const uint16_t *src = pixels + (flip_y ? n-1-y-r : y+r)*n;
+                uint16_t *dest = s_lcd_dma + r*n;
+                if (!flip_x) memcpy(dest,src,n*sizeof(uint16_t));
+                else for (int x=0; x<n; ++x) dest[x]=src[n-1-x];
+            }
+        } else {
+            // Read contiguous strips from PSRAM, transpose in internal DMA RAM.
+            for (int x=0; x<n; ++x) {
+                const uint16_t *src = pixels + (flip_x ? n-1-x : x)*n + (flip_y ? n-1-y : y);
+                for (int r=0; r<rows; ++r)
+                    s_lcd_dma[r*n+x] = src[flip_y ? -r : r];
+            }
+        }
+        if (!lcd_draw(0, y, LCD_H_RES, y + rows, s_lcd_dma)) return;
+    }
+    displayed_angle = angle;
+    displayed_mirror = mirror;
+}
+
 static void ui_flush_pending(void)
 {
     if (s_ui_dirty) {
         int64_t before = esp_timer_get_time();
         // Keep LVGL's complete frame in PSRAM. lcd_draw waits for DMA completion.
-        for (int y = 0; y < LCD_V_RES; y += LCD_DMA_ROWS) {
-            int rows = LCD_V_RES - y < LCD_DMA_ROWS ? LCD_V_RES - y : LCD_DMA_ROWS;
-            memcpy(s_lcd_dma, s_lcd_fb + y * LCD_H_RES, rows * LCD_H_RES * sizeof(uint16_t));
-            if (!lcd_draw(0, y, LCD_H_RES, y + rows, s_lcd_dma)) break;
-        }
+        display_pixels(s_lcd_fb);
         if (s_anim_job.active) {
             s_anim_job.lcd_us += esp_timer_get_time() - before;
         }
@@ -3391,7 +3425,7 @@ static bool sys_config_load(void)
 
 static void print_config_list(void)
 {
-    printf("\n----- animations: sa:<idx>[,x,y,m,times,stop,clean[,back]] -----\n");
+    network_printf("\n----- animations: sa:<idx>[,x,y,m,times,stop,clean[,back]] -----\n");
     int shown = 0;
     for (int i = 0; i < SYS_MAX_ANIMS; i++) {
         anim_cfg_t *a = &s_cfg.anims[i];
@@ -3399,7 +3433,7 @@ static void print_config_list(void)
             continue;
         }
         anim_cache_t *c = &s_anim_cache[i];
-        printf("[%2d] %-16s frames=%d start=%d t=%dms x=%d y=%d w=%d h=%d "
+        network_printf("[%2d] %-16s frames=%d start=%d t=%dms x=%d y=%d w=%d h=%d "
                "cache=%s%uKB\n",
                i, a->name, a->frames, a->start, a->interval_ms,
                a->x == INT_MIN ? -1 : a->x,
@@ -3410,15 +3444,15 @@ static void print_config_list(void)
         shown++;
     }
     if (shown == 0) {
-        printf("(none)\n");
+        network_printf("(none)\n");
     }
     const event_cfg_t *boot = &s_cfg.events[EVT_UPSD];
-    printf("boot: storage=%s upSD=%d\n", s_sd_card ? "TF" : (s_sd_mounted ? "Flash" : "none"), boot->count);
-    for (int i = 0; i < boot->count; ++i) printf("upSD[%d]=%s\n", i, boot->actions[i]);
-    printf("images=%d ui=%d always=%d anim-cache=%uKB\n",
+    network_printf("boot: storage=%s upSD=%d\n", s_sd_card ? "TF" : (s_sd_mounted ? "Flash" : "none"), boot->count);
+    for (int i = 0; i < boot->count; ++i) network_printf("upSD[%d]=%s\n", i, boot->actions[i]);
+    network_printf("images=%d ui=%d always=%d anim-cache=%uKB\n",
            s_cfg.image_count, s_cfg.ui_count, s_cfg.always_count,
            (unsigned)(s_anim_cache_bytes / 1024));
-    printf("-----------------------------------------------------------\n\n");
+    network_printf("-----------------------------------------------------------\n\n");
 }
 
 /* ============================ 动画播放 ============================ */
@@ -4231,7 +4265,7 @@ static void send_over(int index)
     char msg[32];
     int n = snprintf(msg, sizeof(msg), "sa:%d over\n", index);
     if (s_uart_ready && n > 0) {
-        uart_write_bytes(UART_INPUT_PORT, msg, n);
+        protocol_write(msg, n);
     }
     ESP_LOGI(TAG, "serial: %.*s", n > 0 ? n - 1 : 0, msg);
     event_on_back(index);
@@ -4525,7 +4559,7 @@ static void report_ram(bool reply)
         char msg[32];
         int n = snprintf(msg, sizeof(msg), "bk:ram,%d\n", pct);
         if (n > 0) {
-            uart_write_bytes(UART_INPUT_PORT, msg, n);
+            protocol_write(msg, n);
             ESP_LOGI(TAG, "serial: %.*s", n - 1, msg);
         }
     }
@@ -4781,7 +4815,7 @@ static void cmd_unload(const sys_cmd_t *cmd)
 static void sd_reply(const char *msg)
 {
     if (s_uart_ready) {
-        uart_write_bytes(UART_INPUT_PORT, msg, strlen(msg));
+        protocol_write(msg, strlen(msg));
     }
     if (!strncmp(msg, "cfg:", 4)) return;  /* Never echo configuration bytes into logs. */
     size_t n = strlen(msg);
@@ -4915,9 +4949,7 @@ static bool system_reload(void)
         ESP_LOGE(TAG, "config not loaded; showing background only");
         memset(&s_cfg, 0, sizeof(s_cfg));
         s_cfg.loaded = false;
-        if (s_lcd_panel != NULL) {
-            esp_lcd_panel_mirror(s_lcd_panel, false, false);
-        }
+        network_default_mirror(0);
         if (s_lv_disp != NULL) {
             ui_set_screen_style();
             lv_obj_invalidate(lv_scr_act());
@@ -4927,17 +4959,7 @@ static bool system_reload(void)
         return false;
     }
 
-    /* 屏幕硬镜像（ST7789 MADCTL）；sr 后按新配置重新应用 */
-    if (s_lcd_panel != NULL) {
-        esp_err_t err = esp_lcd_panel_mirror(s_lcd_panel, s_cfg.mirror_x,
-                                             s_cfg.mirror_y);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "screen mirror apply failed: %s", esp_err_to_name(err));
-        }
-        ESP_LOGI(TAG, "screen mirror: %s",
-                 s_cfg.mirror_x && s_cfg.mirror_y ? "xy" :
-                 s_cfg.mirror_x ? "x" : s_cfg.mirror_y ? "y" : "none");
-    }
+    network_default_mirror((s_cfg.mirror_x ? 1 : 0) | (s_cfg.mirror_y ? 2 : 0));
 
     memset(s_btn_state, 0, sizeof(s_btn_state));
     ui_build_from_config();
@@ -5182,6 +5204,112 @@ static void cfg_read_chunk(unsigned offset, int ui)
     sd_reply(reply);
 }
 
+static atomic_bool s_testing;
+// Called only by the render task, like cfg_command. Binary blocks never
+// enter the UART parser. The journal is shared with cfg only at commit.
+#define LAN_TMP SD_MOUNT_POINT "/ppfile.tmp"
+#define LAN_LIMIT (16u*1024u*1024u)
+static bool asset_path(const char *rel) {
+    const char *ext=strrchr(rel,'.');
+    if (!ext || strchr(rel,'~') || strstr(rel,"//")) return false;
+    if (!strncmp(rel,"ui/",3)) return ascii_ieq(ext,".txt");
+    if (!strncmp(rel,"fonts/",6)) return ascii_ieq(ext,".bin") || ascii_ieq(ext,".txt");
+    return (!strncmp(rel,"anim/",5) || !strncmp(rel,"images/",7) ||
+            !strncmp(rel,"img/",4)) && ascii_ieq(ext,".espimg");
+}
+
+static size_t file_request(char *req, size_t len, char *out, size_t cap) {
+    static char current[SYS_PATH_MAX];
+    static unsigned cursor,total,expected,rolling;
+    if (!s_sd_card || !s_sd_mounted) return snprintf(out,cap,"ERR TF");
+    if (cfg_text || atomic_load(&s_testing)) return snprintf(out,cap,"ERR busy");
+    char *body=memchr(req,'\n',len);
+    if (!body || body==req || memchr(req,0,body-req)) return snprintf(out,cap,"ERR header");
+    *body++=0;
+    size_t count=len-(body-req);
+    unsigned off,size,crc;
+    int pos=0;
+    if (sscanf(req+1," %u %u %x %n",&off,&size,&crc,&pos)!=3 || !pos)
+        return snprintf(out,cap,"ERR fields");
+    char *rel=req+1+pos;
+    if (ascii_ieq(rel,"ppfile.tmp") || (*rel && !sd_update_rel_valid(rel)) || strpbrk(rel,"*?\"<>|") ||
+        (*req!='L' && !*rel)) return snprintf(out,cap,"ERR path");
+    char path[SYS_PATH_MAX+16];
+    snprintf(path,sizeof(path),SD_MOUNT_POINT "/%s",rel);
+    if (*req=='L') {
+        DIR *dir=opendir(*rel ? path : SD_MOUNT_POINT);
+        if (!dir) return snprintf(out,cap,"ERR directory");
+        size_t n=0;
+        unsigned i=0;
+        struct dirent *e;
+        while ((e=readdir(dir))) {
+            if (!sd_update_rel_valid(e->d_name) || ascii_ieq(e->d_name,"ppfile.tmp")) continue;
+            if (i++<off) continue;
+            if (n+strlen(e->d_name)+8>=cap) {
+                n+=snprintf(out+n,cap-n,"+\n");
+                break;
+            }
+            n+=snprintf(out+n,cap-n,"%c%s\n",e->d_type==DT_DIR?'D':'F',e->d_name);
+        }
+        closedir(dir);
+        return n;
+    }
+    if (*req=='G' || *req=='C') {
+        FILE *fp=fopen(path,"rb");
+        if (!fp) return snprintf(out,cap,errno==ENOENT?"MISS":"ERR open");
+        bool ok=!fseek(fp,0,SEEK_END);
+        long end=ftell(fp);
+        ok=ok && end>=0 && end<=LAN_LIMIT && off<=end && !fseek(fp,off,SEEK_SET);
+        size_t n=0;
+        unsigned sum=~0u;
+        while (ok && off+n<end) {
+            size_t part=fread(out+32,1,cap-32,fp);
+            if (!part) { ok=false; break; }
+            n+=part;
+            if (*req=='G') break;
+            sum=img_crc32_update(sum,(uint8_t *)out+32,part);
+            if (n%(16*(cap-32))==0) vTaskDelay(1);
+        }
+        ok=ok && !ferror(fp);
+        fclose(fp);
+        if (!ok) return snprintf(out,cap,"ERR read");
+        if (*req=='C') return snprintf(out,cap,"%ld %08x",end,~sum);
+        memset(out,0,32);
+        snprintf(out,32,"OK %ld",end);
+        return n+32;
+    }
+    if (*req!='P' || !asset_path(rel) || !count || size>LAN_LIMIT || off>size || count>size-off)
+        return snprintf(out,cap,"ERR resource");
+    if (!off) {
+        for (char *p=path+strlen(SD_MOUNT_POINT)+1; *p; p++) {
+            if (*p!='/') continue;
+            *p=0;
+            if (mkdir(path,0755) && errno!=EEXIST) return snprintf(out,cap,"ERR mkdir");
+            *p='/';
+        }
+        strcpy(current,rel);
+        total=size; expected=crc; cursor=0; rolling=~0u;
+    }
+    if (off!=cursor || total!=size || crc!=expected || strcmp(current,rel))
+        return snprintf(out,cap,"ERR offset");
+    FILE *fp=fopen(LAN_TMP,off?"ab":"wb");
+    if (!fp) return snprintf(out,cap,"ERR create");
+    bool ok=!fseek(fp,0,SEEK_END) && ftell(fp)==off && fwrite(body,1,count,fp)==count;
+    if (!sd_update_close(fp) || !ok) return snprintf(out,cap,"ERR write");
+    rolling=img_crc32_update(rolling,(const uint8_t *)body,count);
+    cursor+=count;
+    if (cursor==total) {
+        current[0]=0;
+        if (~rolling!=expected) return snprintf(out,cap,"ERR CRC");
+        if (!sd_update_recover() || rename(LAN_TMP,SYNC_NEW) || !sd_update_commit(path,rel)) {
+            sd_update_recover();
+            return snprintf(out,cap,"ERR commit");
+        }
+        if (!sd_update_recover()) return snprintf(out,cap,"ERR cleanup");
+    }
+    return snprintf(out,cap,"OK %u",cursor);
+}
+
 static void cfg_command(const char *line)
 {
     unsigned size, crc;
@@ -5261,7 +5389,7 @@ typedef struct {
     bool deep;
 } sd_test_t;
 
-static atomic_bool s_testing;
+
 
 static void diag_line(const char *format, ...)
 {
@@ -5272,7 +5400,7 @@ static void diag_line(const char *format, ...)
     va_end(args);
     if (len > 0 && len < sizeof(line) - 1) {
         line[len++] = '\n';
-        uart_write_bytes(UART_INPUT_PORT, line, len);
+        protocol_write(line, len);
     }
 }
 
@@ -5568,10 +5696,23 @@ static void render_task(void *arg)
     TickType_t last_retry = xTaskGetTickCount();
 
     splash_show();
+    bool casting=false;
     boot_reader_start();
     system_reload();
 
     while (true) {
+        if (network_cast(display_pixels)) {
+            casting=true;
+            render_alive=true;
+            vTaskDelay(1);
+            continue;
+        }
+        if (!casting && (displayed_angle != network_rotation() || displayed_mirror != network_mirror())) display_pixels(s_lcd_fb);
+        if (casting) {
+            casting=false;
+            s_ui_dirty=true;
+            ui_flush_pending();
+        }
         if (s_boot_anim_pending) {
             splash_refresh();
             if (!s_anim_job.active) {
@@ -5592,6 +5733,7 @@ static void render_task(void *arg)
 
         if (cfg_text && xTaskGetTickCount() - cfg_activity > pdMS_TO_TICKS(10000))
             cfg_finish(NULL);
+        network_files(file_request);
         ram_preview_tick();
         if (ram_preview_busy()) {
             ui_refresh();
@@ -5738,7 +5880,7 @@ static void touch_report(bool include_thresholds)
         }
     }
     reply[used++] = '\n';
-    uart_write_bytes(UART_INPUT_PORT, reply, used);
+    protocol_write(reply, used);
 }
 
 static esp_err_t touch_read(touch_pad_t pad, uint32_t *value)
@@ -5879,23 +6021,23 @@ static int touch_input_init(void)
 
 static void print_help(void)
 {
-    printf("\n----- sys commands -----\n");
-    printf("sa:<idx>[,x,y,m,times,stop,clean[,back]]\n");
-    printf("   m=x|y|xy mirror, times=0 infinite,\n");
-    printf("   stop=N pause at frame N / clean=N clear at frame N after times,\n");
-    printf("   back=b -> reply \"sa:<idx> over\" after times\n");
-    printf("pl:anim,<n> | pl:img,<n> | pl:ui,<n>       preload resource\n");
-    printf("ul:anim,<n> | ul:img,<n> | ul:ui,<n> | ul:all   unload (incl. ml)\n");
-    printf("cn:ram -> bk:ram,<pct> | cn:esp -> bk:esp | cn:touch -> touch readings\n");
+    network_printf("\n----- sys commands -----\n");
+    network_printf("sa:<idx>[,x,y,m,times,stop,clean[,back]]\n");
+    network_printf("   m=x|y|xy mirror, times=0 infinite,\n");
+    network_printf("   stop=N pause at frame N / clean=N clear at frame N after times,\n");
+    network_printf("   back=b -> reply \"sa:<idx> over\" after times\n");
+    network_printf("pl:anim,<n> | pl:img,<n> | pl:ui,<n>       preload resource\n");
+    network_printf("ul:anim,<n> | ul:img,<n> | ul:ui,<n> | ul:all   unload (incl. ml)\n");
+    network_printf("cn:ram -> bk:ram,<pct> | cn:esp -> bk:esp | cn:touch -> touch readings\n");
     puts("sd:info | sd:bench | sd:bench,deep");
-    printf("cfg:read,<offset> | cfg:begin,<size>,<crc32> | cfg:data,<offset>,<hex> | cfg:end (TF text)\n");
-    printf("su:<idx>[,<lv>] show UI (lv 0=below anim / 1=above)\n");
-    printf("ef:1,rtc / ef:0,rtc RTC refresh\n");
-    printf("cn:rtc,<y>,<m>,<d>,<h>,<mi>[,<s>] set RTC time\n");
-    printf("ml:c,<num>,<kind>,(k=v,...),(mov),<lv>,<ak>  create/modify widget\n");
-    printf("ml:k,<num> | ml:k,all                       destroy widget(s)\n");
-    printf("sa:stop | sa:list | sr | cn:esp\n");
-    printf("------------------------\n\n");
+    network_printf("cfg:read,<offset> | cfg:begin,<size>,<crc32> | cfg:data,<offset>,<hex> | cfg:end (TF text)\n");
+    network_printf("su:<idx>[,<lv>] show UI (lv 0=below anim / 1=above)\n");
+    network_printf("ef:1,rtc / ef:0,rtc RTC refresh\n");
+    network_printf("cn:rtc,<y>,<m>,<d>,<h>,<mi>[,<s>] set RTC time\n");
+    network_printf("ml:c,<num>,<kind>,(k=v,...),(mov),<lv>,<ak>  create/modify widget\n");
+    network_printf("ml:k,<num> | ml:k,all                       destroy widget(s)\n");
+    network_printf("sa:stop | sa:list | sr | cn:esp\n");
+    network_printf("------------------------\n\n");
 }
 
 static void handle_sa_fields(char *arg, bool startup)
@@ -6140,7 +6282,7 @@ static void handle_line(char *line)
         const char *arg = trim_ws(s + 3);
         if (ascii_ieq(arg, "esp")) {
             if (s_uart_ready) {
-                uart_write_bytes(UART_INPUT_PORT, "bk:esp\n", 7);
+                protocol_write("bk:esp\n", 7);
                 ESP_LOGD(TAG, "serial: bk:esp");
             }
             return;
@@ -6794,6 +6936,11 @@ static void input_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+        static char wireless[512];
+        if (network_read(wireless)) {
+            if (!strncmp(wireless, "net:", 4)) network_command(wireless+4);
+            else handle_line(wireless);
+        }
         int n = uart_read_bytes(UART_INPUT_PORT, rx_buf, sizeof(rx_buf),
                                 pdMS_TO_TICKS(20));
         for (int i = 0; i < n; i++) {
@@ -6809,7 +6956,7 @@ static void input_task(void *arg)
             }
             if (tail_matches(tail, tail_len, hello, 6)) {
                 static const char reply[] = "bk esp\n";
-                uart_write_bytes(UART_INPUT_PORT, reply, sizeof(reply) - 1);
+                protocol_write(reply, sizeof(reply) - 1);
                 ESP_LOGI(TAG, "PC handshake: cn esp -> bk esp");
                 tail_len = 0;
             }
@@ -6849,16 +6996,16 @@ void app_main(void)
 
     bool uart_ok = uart_input_init();
 
-    printf("\n\n===== " CONFIG_IDF_TARGET " PlugPet =====\n");
-    printf("LCD  : ST7789 240x240 SCLK=%d MOSI=%d CS=%d DC=%d RST=%d BL=%d\n",
+    network_printf("\n\n===== " CONFIG_IDF_TARGET " PlugPet =====\n");
+    network_printf("LCD  : ST7789 240x240 SCLK=%d MOSI=%d CS=%d DC=%d RST=%d BL=%d\n",
            LCD_PIN_SCLK, LCD_PIN_MOSI, LCD_PIN_CS, LCD_PIN_DC, LCD_PIN_RST, LCD_PIN_BL);
-    printf("SD   : SDIO %d-bit CLK=%d CMD=%d D0=%d D1=%d D2=%d D3=%d @%d kHz\n",
+    network_printf("SD   : SDIO %d-bit CLK=%d CMD=%d D0=%d D1=%d D2=%d D3=%d @%d kHz\n",
            SD_SDIO_WIDTH, SD_PIN_CLK, SD_PIN_CMD, SD_PIN_D0, SD_PIN_D1,
            SD_PIN_D2, SD_PIN_D3, SD_SDIO_FREQ_KHZ);
-    printf("CFG  : " CFG_PATH " (read at boot; send sr to reload)\n");
-    printf("CMD  : sa | sa:stop | sa:list | pl | ul | su | ml | ef | cn:ram/rtc | sr\n");
-    printf("       cfg:begin/data/end | cfg:web/webread/image (TF card text only)\n");
-    printf("==================================================\n\n");
+    network_printf("CFG  : " CFG_PATH " (read at boot; send sr to reload)\n");
+    network_printf("CMD  : sa | sa:stop | sa:list | pl | ul | su | ml | ef | cn:ram/rtc | sr\n");
+    network_printf("       cfg:begin/data/end | cfg:web/webread/image (TF card text only)\n");
+    network_printf("==================================================\n\n");
 
     if (display_init() == ESP_OK) {
         ui_init();

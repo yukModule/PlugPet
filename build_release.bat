@@ -19,11 +19,6 @@ if not "%~2"=="" goto bad_args
 set "OUT=%~f1"
 if not defined OUT for %%I in ("%~dp0release") do set "OUT=%%~fI"
 set "MON=%OUT%\PC_Monitor"
-where /q cmake.exe
-if errorlevel 1 (
-    >&2 echo [FAIL] cmake.exe was not found. Add CMake and MinGW-w64 to PATH.
-    exit /b 1
-)
 set "MAKE_EXE=mingw32-make.exe"
 where /q "%MAKE_EXE%"
 if errorlevel 1 (
@@ -45,9 +40,6 @@ if not "%ERRORLEVEL%"=="0" goto fail
 set "STEP=Build PC_Monitor"
 call :build "%SRC%\PC_Monitor"
 if not "%ERRORLEVEL%"=="0" goto fail
-set "STEP=Build PC_Assistant"
-call "%SRC%\PC_Assistant\build.bat" "%SRC%\PC_Assistant\release"
-if not "%ERRORLEVEL%"=="0" goto fail
 
 set "STEP=Prepare release directory"
 if not exist "%MON%\." (
@@ -63,9 +55,6 @@ call :copy_file "%SRC%\PC_Monitor\PC_Monitor.exe" "%MON%\PC_Monitor.exe"
 if not "%ERRORLEVEL%"=="0" goto fail
 call :seed "%ROOT%\release\PC_Monitor\config.json" "%MON%\config.json"
 if not "%ERRORLEVEL%"=="0" goto fail
-set "STEP=Publish PC_Assistant"
-call :copy_file "%SRC%\PC_Assistant\release\PC_Assistant.exe" "%OUT%\PC_Assistant.exe"
-if not "%ERRORLEVEL%"=="0" goto fail
 set "STEP=Publish WebUI"
 call "%SRC%\PC_Assistant_WebUI\build_host.bat" "%OUT%"
 if not "%ERRORLEVEL%"=="0" goto fail
@@ -78,12 +67,15 @@ call :seed "%ROOT%\release\README.md" "%OUT%\README.md"
 if not "%ERRORLEVEL%"=="0" goto fail
 if /I "%OUT%"=="%ROOT%\release" goto done
 set "STEP=Package firmware and OTA resources"
-for %%F in (PlugPetFlash.exe DL_FW.bat TF_DIAG.bat TF_GPIO.bat TF_GPIO.md NETWORK.md Stop_WebUI.bat) do (
+for %%F in (PlugPetFlash.exe NETWORK.md) do (
     call :copy_file "%ROOT%\release\%%F" "%OUT%\%%F"
     if errorlevel 1 goto fail
 )
-xcopy "%ROOT%\release\ESP_Firmware\*" "%OUT%\ESP_Firmware" /E /I /Y /Q >nul
-if errorlevel 1 goto fail
+if not exist "%OUT%\ESP_Firmware\." mkdir "%OUT%\ESP_Firmware"
+for %%F in (firmware.bin TF_GPIO.md) do (
+    call :copy_file "%ROOT%\release\ESP_Firmware\%%F" "%OUT%\ESP_Firmware\%%F"
+    if errorlevel 1 goto fail
+)
 if exist "%OUT%\sdcard\." goto done
 xcopy "%ROOT%\release\sdcard\*" "%OUT%\sdcard" /E /I /Y /Q >nul
 if not "%ERRORLEVEL%"=="0" goto fail

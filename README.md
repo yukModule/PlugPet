@@ -95,15 +95,15 @@ CMD 和 DAT0–DAT3 各用约 10 kΩ 上拉到 3V3。卡座已经带上拉时可
 
 #### 免安装烧录（使用发布包）
 
-Windows 10/11 x64 解压发布包后双击 `release/PlugPetFlash.exe`，选择正式固件、串口并确认。已内置 Python、esptool 和固件，无需另装开发环境。命令行仍可使用以下脚本。
+Windows 10/11 x64 解压发布包后双击 `release/PlugPetFlash.exe`，选择正式固件、串口并确认。已内置 Python、esptool 和固件，无需另装开发环境。也可以在命令行直接指定串口。
 
 ```bat
-release\DL_FW.bat COM7
-release\DL_FW.bat COM7 115200
-release\DL_FW.bat --stage    :: 只从 ESP_drive 构建目录刷新 ESP_Firmware
+release\PlugPetFlash.exe COM7
+release\PlugPetFlash.exe COM7 115200
+release\PlugPetFlash.exe --stage    :: 只从 ESP_drive 构建目录刷新 ESP_Firmware
 ```
 
-默认烧录随包镜像。需要使用本地编译结果时先运行 `release\DL_FW.bat --stage`。
+默认烧录随包镜像。需要使用本地编译结果时先运行 `release\PlugPetFlash.exe --stage`。
 
 [网络与系统](release/NETWORK.md) 支持 2.4 GHz Wi-Fi 配网、自动重连、网络校时和 OTA。旧单分区设备须先通过 USB 刷入完整发布包，后续无线升级只选 `release/ESP_Firmware/firmware.bin`。
 
@@ -134,7 +134,7 @@ pio device monitor -e esp32s3_n16r8 --port COM7 --echo --eol LF
 
 将 `release/sdcard/` 里的内容复制到 FAT32 TF 卡根目录。确认卡上路径为 `config.txt`、`anim/`、`ui/` 和 `fonts/`。安全弹出卡，断电插卡后再开机。
 
-在上位机 **设备** 页可直接发送下列指令。使用独立串口终端时，先在上位机断开连接，再以 115200 8N1、行尾 LF 发送。
+在 WebUI **串口终端** 页可直接发送下列指令。使用独立串口终端时，先在上位机断开连接，再以 115200 8N1、行尾 LF 发送。
 
 | 发送 | 预期结果 |
 |---|---|
@@ -153,19 +153,9 @@ pio device monitor -e esp32s3_n16r8 --port COM7 --echo --eol LF
 2. 在「工作区」打开 TF 卡目录或读取设备配置。UART 只传文本。新增动画和图片请通过读卡器复制到卡上。
 3. 在「插件管理」启动 Monitor，设置识别插件、响应插件、参数和连线。关闭 WebUI 后，Monitor 仍可独立运行。
 
-### 旧版 Windows 上位机兼容说明
-
-**换电脑恢复配置**：先连接 ESP32，在「设备」或「触摸事件」点击「读取设备配置」。没有本地工作区时可直接从「设备」进入。校验通过后确认替换，程序会备份已有文件到 `sdcard/config.txt.*.bak` 并重新加载。未保存的编辑会丢失，请提前保存。只读取设备当前挂载的 `config.txt`（最多 64 KiB），不会写卡。预览用的图片、动画帧、字体及独立界面文件请另从 TF 卡复制。需要支持 `cfg:read` 的固件，旧版可用读卡器将卡根目录的配置复制回本地。
-
-**只改触摸事件、开机动作或播放参数时**，保存后点击「设备 → 发送配置」，通过 UART 更新 TF 卡上的 `config.txt`。需要支持 [配置传输协议](PlugPet/ESP_drive/README.md#更新-tf-卡配置) 的固件。新增素材仍需复制到卡上。
-
-1. 打开 [PC_Assistant.exe](release/PC_Assistant.exe)，进入 **工作区 → 加载配置**。应用使用同级的 `sdcard/` 和 `PC_Monitor/`，使用发布包时请保留这两个目录。
-2. 点击顶栏的 ESP32 连接状态进入 **设备** 页。COM 口留空可自动查找，也可填写实际端口后点 **连接**。如果独立的插件宿主正在使用串口，从托盘菜单退出宿主后再连接。
-3. 在动画制作页导入 GIF 并导出到工作区。将资源复制到 TF 卡，断电插卡后开机，在动画预览页选中动画并点击「播放到设备」。
-
 ### 共享 ESP32 串口
 
-同时更新 `PC_Assistant.exe` 和 `PC_Monitor/PC_Monitor.exe`，在同一 Windows 会话、同一账户和相同权限下运行。先启动任意一方并连接 ESP32，再启动另一方，自动扫描优先尝试已共享的端口。上位机「设备」页显示「与 Monitor 共享」。任一方退出，另一方仍可通信。烧录或使用第三方串口工具前，请断开上位机并从托盘退出 Monitor。
+在同一 Windows 会话和账户下，以相同权限启动 WebUI 与 Monitor。在 WebUI 选择「共享连接」共用串口。烧录前请断开 WebUI 并从托盘退出 Monitor。
 
 需要长期运行 M/R 插件时，在 `release/PC_Monitor/` 下运行：
 
@@ -271,7 +261,7 @@ M 的一个模式输出口只连接一个 R，一个 R 可被多个 M 连接；�
 ├─ assets/                    动画素材工程（GIF / 拆帧）
 ├─ document/功能指令表.xlsx   串口指令规范
 ├─ release/                   已装配的免编译运行包
-│  ├─ PC_Assistant.exe
+│  ├─ Start_WebUI.bat         上位机入口
 │  ├─ PC_Monitor/             PC_Monitor.exe + M/R 插件 + 配置
 │  └─ sdcard/                 SD 卡内容 + 助手工作副本（单一来源）
 │     ├─ config.txt           索引配置（动画 / 图片 / UI / 事件 / 常驻）
@@ -392,7 +382,7 @@ touchLD=[sa:1,6,70,x,2,,,b],[ul:all]
 
 ---
 
-## PC_Assistant 功能
+## 旧版 PC_Assistant 功能（仅保留源码，需单独构建）
 
 | 页面 | 能力 |
 |---|---|
