@@ -28,6 +28,8 @@ typedef struct {
 } settings_t;
 static settings_t cfg = {.zone = 480};
 static nvs_handle_t store;
+static atomic_int brightness = 100;
+int network_brightness(void) { return brightness; }
 static int rotation, mirror_override = 4, mirror_default;
 void network_default_mirror(int mask) { __atomic_store_n(&mirror_default,mask,__ATOMIC_RELAXED); }
 static int mirror_setting(void) { return __atomic_load_n(&mirror_override,__ATOMIC_RELAXED); }
@@ -225,11 +227,25 @@ void network_files(size_t (*process)(char *,size_t,char *,size_t)) {
 typedef struct {
     uint8_t wire[CAST_MAX+28], jpeg[CAST_MAX], work[8192];
     uint16_t pixels[2][240*240];
+    // PPA0 (black) or PPA1 (desktop) + 2-bit alpha (four pixels per byte, low bits first) + JPEG.
+    uint8_t alpha[2][240*240/4];
+    bool keyed[2], overlay[2];
     size_t pos, size;
     int back;
 } cast_t;
 static cast_t *cast;
 static SemaphoreHandle_t cast_lock;
+static _Atomic(SemaphoreHandle_t) cast_ready;
+static atomic_uint skipped;
+
+unsigned network_cast_skipped(void) { return skipped; }
+
+// Binary notification coalesces arrivals. Timeout keeps rotation and expiry responsive.
+void network_cast_wait(unsigned ms) {
+    SemaphoreHandle_t ready_sem = cast_ready;
+    if (ready_sem) xSemaphoreTake(ready_sem, pdMS_TO_TICKS(ms));
+    else vTaskDelay(pdMS_TO_TICKS(ms));
+}
 static int64_t cast_until;
 static bool fresh, decoding;
 static uint8_t cast_token[16];
@@ -257,11 +273,20 @@ static bool decode_cast(size_t n) {
     JDEC jd={0};
     cast->size=n;
     cast->pos=0;
+    bool overlay=n>4 && !memcmp(cast->jpeg,"PPA1",4);
+    bool keyed=overlay || (n>4 && !memcmp(cast->jpeg,"PPA0",4));
+    cast->overlay[cast->back]=overlay;
+    cast->keyed[cast->back]=keyed;
+    if (keyed) {
+        if (n<=4+sizeof(cast->alpha[0])) return false;
+        memcpy(cast->alpha[cast->back],cast->jpeg+4,sizeof(cast->alpha[0]));
+        cast->pos=4+sizeof(cast->alpha[0]);
+    }
     return jd_prepare(&jd,jpeg_input,cast->work,sizeof(cast->work),cast)==JDR_OK &&
         jd.width==240 && jd.height==240 && jd_decomp(&jd,jpeg_block,0)==JDR_OK;
 }
 
-bool network_cast(void (*draw)(const uint16_t *)) {
+bool network_cast(void (*draw)(const uint16_t *), const uint16_t *desktop) {
     if (!cast_lock) return false;
     xSemaphoreTake(cast_lock,portMAX_DELAY);
     bool active=cast_until>esp_timer_get_time();
@@ -271,10 +296,26 @@ bool network_cast(void (*draw)(const uint16_t *)) {
         fresh=false;
     }
     static int last_angle;
-    int angle = network_rotation() + network_mirror();
+    int angle = network_rotation() + network_mirror() + 360 * network_brightness();
     if (active && (fresh || angle != last_angle)) {
         last_angle = angle;
-        draw(cast->pixels[1-cast->back]);
+        int front=1-cast->back;
+        uint16_t *frame=cast->pixels[front];
+        // Only blend on a new frame. Redrawing after rotation must not blend twice.
+        if (fresh && cast->keyed[front]) {
+            for (int i=0; i<240*240; ++i) {
+                unsigned a=(cast->alpha[front][i>>2] >> (2*(i&3))) & 3;
+                if (a==3) continue;
+                uint16_t base=cast->overlay[front] ? desktop[i] : 0;
+                if (!a) { frame[i]=base; continue; }
+                unsigned fg=__builtin_bswap16(frame[i]), bg=__builtin_bswap16(base);
+                unsigned r=((fg>>11)*a+(bg>>11)*(3-a)+1)/3;
+                unsigned g=(((fg>>5)&63)*a+((bg>>5)&63)*(3-a)+1)/3;
+                unsigned b=((fg&31)*a+(bg&31)*(3-a)+1)/3;
+                frame[i]=__builtin_bswap16((r<<11)|(g<<5)|b);
+            }
+        }
+        draw(frame);
         fresh=false;
     }
     xSemaphoreGive(cast_lock);
@@ -321,11 +362,16 @@ static esp_err_t receive_cast(httpd_req_t *r) {
         xSemaphoreTake(cast_lock,portMAX_DELAY);
         if (stop) { cast_until=0; cast_fd=-1; fresh=false; }
         else if (!status) {
-            if (!hold) { cast->back^=1; fresh=true; }
+            if (!hold) {
+                if (fresh) ++skipped;
+                cast->back^=1;
+                fresh=true;
+            }
             if (!hold || cast_until>esp_timer_get_time()) cast_until=esp_timer_get_time()+3000000;
             else status=2;
         }
         xSemaphoreGive(cast_lock);
+        if (cast_ready && !status && !hold) xSemaphoreGive(cast_ready);
         esp_fill_random(cast_token,16);
         esp_fill_random(answer,12);
         memcpy(answer+12,cast_token,16);
@@ -409,7 +455,7 @@ static esp_err_t rpc(httpd_req_t *r) {
         char *line=payload;
         if (strlen(line)!=size-28 || strpbrk(line,"\r\n") ||
             (!strncmp(line,"net:",4) && strcmp(line,"net:status") && strcmp(line,"net:scan") &&
-             strncmp(line,"net:clock,",10) && strncmp(line,"net:rotate,",11) && strncmp(line,"net:mirror,",11))) {
+             strncmp(line,"net:clock,",10) && strncmp(line,"net:rotate,",11) && strncmp(line,"net:mirror,",11) && strncmp(line,"net:brightness,",15))) {
             result=httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"USB only");
             goto done;
         }
@@ -453,6 +499,9 @@ static void serve(void) {
     if (server || !paired()) return;
 
     httpd_config_t opt = HTTPD_DEFAULT_CONFIG();
+    // 10 lwIP sockets: 3 HTTPD internals, 1 UDP discovery, 1 spare.
+    // Evict idle sessions before accept() runs out of descriptors.
+    opt.max_open_sockets = 5;
     opt.max_uri_handlers=10;
     opt.stack_size = 8192;
     opt.recv_wait_timeout = 5;
@@ -510,10 +559,10 @@ static void status(void) {
     }
     const char *s = online ? (char *)ap.ssid : cfg.profiles[current].name;
     hex((const uint8_t*)s, strnlen(s,32), name);
-    network_printf("net:state,%s,%s," IPSTR ",%d,%d,%d,%d,%d,%d,%s,%s,%d,%d,%d\n",
+    network_printf("net:state,%s,%s," IPSTR ",%d,%d,%d,%d,%d,%d,%s,%s,%d,%d,%d,%d\n",
         cfg.disabled ? "off" : online ? "online" : *s ? "retry" : "idle",
         name, IP2STR(&ip.ip), ap.rssi, reason, cfg.zone, !cfg.manual, synced, paired(),
-        esp_app_get_description()->version, esp_ota_get_running_partition()->label, network_rotation(), network_mirror(), mirror_setting());
+        esp_app_get_description()->version, esp_ota_get_running_partition()->label, network_rotation(), network_mirror(), mirror_setting(), network_brightness());
 }
 static void reset_link(void) {
     online = false;
@@ -569,6 +618,18 @@ static void command(char *s) {
         cfg.disabled = false;
         save();
         reset_link();
+    } else if (!strncmp(s,"brightness,",11)) {
+        const char *arg = s+11;
+        if (strlen(arg)>3 || arg[strspn(arg,"0123456789")]) goto bad;
+        int level = atoi(arg);
+        if (level<30 || level>200) goto bad;
+        if (level != brightness) {
+            if (nvs_set_u8(store,"brightness",level) || nvs_commit(store)) {
+                network_printf("net:error,brightness\n");
+                return;
+            }
+            brightness = level;
+        }
     } else if (!strncmp(s,"mirror,",7)) {
         const char *modes[] = {"none","x","y","xy","auto"};
         int mode = 0;
@@ -682,6 +743,8 @@ void network_start(void) {
     key_lock = xSemaphoreCreateMutex();
     if (!key_lock || nvs_flash_init() || nvs_open("plugnet",NVS_READWRITE,&store)) goto failed;
     uint8_t mode;
+    uint8_t level;
+    if (nvs_get_u8(store,"brightness",&level)==ESP_OK && level>=30 && level<=200) brightness=level;
     if (nvs_get_u8(store,"mirror",&mode)==ESP_OK && mode<=4)
         __atomic_store_n(&mirror_override,mode,__ATOMIC_RELAXED);
     uint8_t turns;
@@ -702,6 +765,7 @@ void network_start(void) {
     output=heap_caps_malloc(2*CAPACITY,MALLOC_CAP_SPIRAM);
     reply_frame=heap_caps_malloc(CAPACITY+28,MALLOC_CAP_SPIRAM);
     inbox=xQueueCreate(3,512);
+    cast_ready=xSemaphoreCreateBinary();
     cast_lock=xSemaphoreCreateMutex();
     output_lock=xSemaphoreCreateMutex();
     commands = xQueueCreate(4,224);

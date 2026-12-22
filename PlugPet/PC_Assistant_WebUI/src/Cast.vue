@@ -10,7 +10,10 @@ import {
   Settings2,
 } from "lucide-vue-next";
 import { bridge, localHost } from "./bridge";
+import {borderColor,keyFrame} from "./chroma";
 import { viewport, castSession } from "./cast";
+import { createCastScaler } from "./castScale";
+const scaler = createCastScaler();
 const props = defineProps<{ ip: string }>();
 defineEmits(["network"]);
 const canvas = ref<HTMLCanvasElement>(),
@@ -42,9 +45,31 @@ let url = "",
   animation = 0,
   last = 0,
   version = 0;
+let paintedGif: VideoFrame | undefined;
 let controller: AbortController | undefined,
   stopping = false;
+const overlay=ref(false), keying=ref(false), autoKey=ref(true), keyColor=ref("#00ff00"), tolerance=ref(38), feather=ref(0), picking=ref(false);
+const original=document.createElement("canvas");
+original.width=original.height=240;
+const sourceCtx=original.getContext("2d",{willReadFrequently:true})!;
+let alpha:Uint8Array<ArrayBuffer>|undefined, detect=true;
+function pickColor(event: MouseEvent) {
+  if (!picking.value || !ready.value) return;
+  const rect=canvas.value!.getBoundingClientRect();
+  const [r,g,b,a]=sourceCtx.getImageData(Math.floor((event.clientX-rect.left)*240/rect.width),Math.floor((event.clientY-rect.top)*240/rect.height),1,1).data;
+  if (!a) return;
+  keyColor.value="#"+[r,g,b].map(v=>v.toString(16).padStart(2,"0")).join("");
+  autoKey.value=false;
+  picking.value=false;
+}
+function detectColor() {
+  picking.value=false;
+  autoKey.value=true;
+  detect=true;
+  repaint();
+}
 function reset() {
+  overlay.value=false; keying.value=false; autoKey.value=true; tolerance.value=38; feather.value=0; picking.value=false;
   zoom.value = 1;
   x.value = y.value = 0.5;
   fill.value = false;
@@ -57,7 +82,10 @@ function cancel() {
   stopping = false;
 }
 function clear() {
+  scaler.clear();
+  paintedGif = undefined;
   version++;
+  detect=true; picking.value=false; alpha=undefined;
   cancel();
   cancelAnimationFrame(animation);
   stream?.getTracks().forEach((t) => {
@@ -88,7 +116,7 @@ function clear() {
   sourceKind.value = "";
   name.value = "选择播放来源";
   message.value = "";
-  reset();
+  zoom.value = 1; x.value = y.value = 0.5; fill.value = false;
 }
 watch(() => props.ip, clear);
 onBeforeUnmount(clear);
@@ -127,6 +155,8 @@ function paint(now: number) {
 }
 function render(now: number) {
   if (now - last < 1000 / 30 - 2) return;
+  if (still.value && ready.value && last !== -Infinity) return;
+  const force = last === -Infinity;
   last = now;
   if (decoder && !paused.value && !loading && now >= due) {
     if (index >= decoder.tracks.selectedTrack.frameCount) {
@@ -141,18 +171,31 @@ function render(now: number) {
   const v = video.value!,
     c = canvas.value!;
   if (!still.value && !image && v.readyState < 2) return;
+  if (!force && image && image === paintedGif) return;
+  paintedGif = image;
+  const sourceWidth = still.value?.width || image?.displayWidth || v.videoWidth;
   const r = viewport(
-    still.value?.width || image?.displayWidth || v.videoWidth,
+    sourceWidth,
     still.value?.height || image?.displayHeight || v.videoHeight,
     fill.value,
     zoom.value,
     x.value,
     y.value,
   );
-  const ctx = c.getContext("2d", { alpha: false })!;
-  ctx.fillStyle = "black";
-  ctx.fillRect(0, 0, 240, 240);
-  ctx.drawImage(still.value || image || v, r.left, r.top, r.width, r.height);
+  const ctx = c.getContext("2d")!;
+  const target=keying.value ? sourceCtx : ctx;
+  if (keying.value) target.clearRect(0,0,240,240);
+  else {ctx.fillStyle="black";ctx.fillRect(0,0,240,240);}
+  scaler.draw(target, still.value || image || v, sourceWidth, r);
+  if (keying.value) {
+    const frame=sourceCtx.getImageData(0,0,240,240);
+    if (detect && autoKey.value) {
+      const color=borderColor(frame.data);
+      if (color) {keyColor.value=color;detect=false;}
+    }
+    alpha=keyFrame(frame.data,keyColor.value,tolerance.value,feather.value);
+    ctx.putImageData(frame,0,0);
+  } else alpha=undefined;
   ready.value = true;
   if (!decoder && !still.value) {
     time.value = v.currentTime;
@@ -244,13 +287,15 @@ async function open(source: "file" | "screen" | "camera", file?: File) {
   }
 }
 let stillChanged = false;
-watch([zoom, x, y, fill], () => {
-  if (still.value) {
+function repaint() {
+  if (ready.value) {
     last = -Infinity;
     render(performance.now());
     stillChanged = true;
   }
-});
+}
+watch([zoom,x,y,fill,keyColor,tolerance,feather,overlay],repaint);
+watch(keying,()=>{detect=true;picking.value=false;repaint();});
 async function toggle() {
   if (!decoder) {
     if (paused.value) await video.value!.play();
@@ -260,9 +305,11 @@ async function toggle() {
   paused.value = !paused.value;
 }
 function jpeg() {
+  const mask=alpha;
+  const prefix=overlay.value ? "PPA1" : "PPA0";
   return new Promise<Blob>((ok, no) =>
-    canvas.value!.toBlob(
-      (b) => (b ? ok(b) : no(Error("编码失败"))),
+    (mask ? original : canvas.value!).toBlob(
+      (b) => (b ? ok(mask ? new Blob([prefix, mask, b]) : b) : no(Error("编码失败"))),
       "image/jpeg",
       quality.value,
     ),
@@ -293,9 +340,9 @@ async function start() {
       const data = hold
         ? new Uint8Array([1]).buffer
         : await (await jpeg()).arrayBuffer();
-      if (data.byteLength > 65536) throw Error("单帧过大，请降低画质");
+      if (data.byteLength > 65536) throw Error("单帧过大，请降低 JPEG 画质或关闭抠色");
       const code = await session.send(data);
-      if (code === 1) throw Error("设备无法解码 JPEG");
+      if (code === 1) throw Error(keying.value ? "透明投屏需要 261204 或更新固件，请升级或关闭抠色" : "设备无法解码 JPEG");
       first = code === 2;
       if (!hold) frames++;
       const now = performance.now();
@@ -331,6 +378,7 @@ async function start() {
   }
 }
 type Task = {
+  source?: string;
   running: boolean;
   paused: boolean;
   loop: boolean;
@@ -351,7 +399,7 @@ function clock(ms: number) {
   const s = Math.floor(ms / 1000);
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
 }
-async function background(action = "status", value?: number | boolean) {
+async function background(action = "status", value?: number | boolean, source = "video") {
   if (!localHost || (action === "status" && (pending.value || polling))) return;
   const id = ++serial;
   if (action === "status") polling = true;
@@ -363,6 +411,7 @@ async function background(action = "status", value?: number | boolean) {
     const settings =
       action === "start"
         ? {
+            source,
             ip: props.ip,
             key: localStorage.getItem("plugpet.ota.key"),
             quality: Math.round(quality.value * 100),
@@ -372,6 +421,7 @@ async function background(action = "status", value?: number | boolean) {
             y: y.value,
             loop: loop.value,
             fill: fill.value,
+            keying:keying.value, overlay:overlay.value, autoKey:autoKey.value, color:keyColor.value, tolerance:tolerance.value, feather:feather.value,
           }
         : {};
     const result = await bridge<Task>("backgroundCast", {
@@ -406,7 +456,7 @@ onBeforeUnmount(() => {
       <header>
         <div>
           <h2>无线投屏</h2>
-          <p>240 × 240 · 临时播放，不写入 TF 卡或 Flash</p>
+          <p>240 × 240 · 自动抗锯齿缩放 · 临时播放，不写入 TF 卡或 Flash</p>
         </div>
         <button :class="ip ? 'outline' : 'primary'" @click="$emit('network')">
           {{ ip ? "Wi-Fi · " + ip : "连接无线设备" }}
@@ -438,7 +488,7 @@ onBeforeUnmount(() => {
             <p v-else>{{ job.status }}</p>
           </div>
           <div class="bar">
-            <strong>{{ job.name || "选择视频" }}</strong
+            <strong>{{ job.name || job.status }}</strong
             ><small>{{ job.ip }}</small>
           </div>
           <template v-if="job.duration">
@@ -479,7 +529,7 @@ onBeforeUnmount(() => {
             <button :disabled="pending" @click="background('stop')">
               <Square />结束串流
             </button>
-            <label
+            <label v-if="job.duration"
               ><input
                 type="checkbox"
                 :checked="job.loop"
@@ -487,14 +537,14 @@ onBeforeUnmount(() => {
               />循环播放</label
             >
           </div>
-          <p v-else>请在 Windows 文件选择框中选择视频或点击取消。<button :disabled="pending" @click="background('stop')">返回浏览器投屏</button></p>
-          <p>预览为低频采样。重新选择视频前请结束当前串流。</p>
+          <p v-else>请在 Windows 中选择文件或确认共享。<button :disabled="pending" @click="background('stop')">返回浏览器投屏</button></p>
+          <p>后台预览显示抠色前的原图，抠色参数在开始后台播放时生效。重新选择来源前请结束当前串流。</p>
         </section>
       </div>
       <div v-show="!job?.running || leaving" class="grid">
         <section>
           <div class="screen">
-            <canvas ref="canvas" width="240" height="240" v-show="ready" />
+            <canvas :class="{keyed:keying,picking}" @click="pickColor" ref="canvas" width="240" height="240" v-show="ready" />
             <div v-if="!ready">
               <Monitor :size="48" />
               <p>点击上方选择来源，或拖入图片、GIF、视频</p>
@@ -550,6 +600,20 @@ onBeforeUnmount(() => {
             <label><input type="checkbox" v-model="fill" />填满屏幕</label
             ><label><input type="checkbox" v-model="loop" />循环播放</label>
           </div>
+          <div class="chroma">
+            <label><input type="checkbox" v-model="keying" />背景抠色</label>
+            <template v-if="keying">
+              <div class="castRow">
+                <button :aria-pressed="autoKey" @click="detectColor">自动取色</button>
+                <input type="color" aria-label="背景色" v-model="keyColor" @input="autoKey=false; picking=false" />
+                <button :disabled="!ready" :aria-pressed="picking" @click="picking=!picking">{{picking?"取消取色":"画面取色"}}</button>
+              </div>
+              <label class="slider">容差 · {{tolerance}}<input type="range" min="0" max="180" v-model.number="tolerance" /></label>
+              <label class="slider">羽化 · {{feather}}<input type="range" min="0" max="120" v-model.number="feather" /></label>
+              <label><input type="checkbox" v-model="overlay" />叠加桌宠画面</label>
+              <p>{{ picking ? "点击预览中的背景取色" : overlay ? "透明区域显示投屏前的桌宠画面。" : "棋盘格表示透明，设备上显示为纯黑。需要新版 261204 固件。" }}</p>
+            </template>
+          </div>
           <label class="slider"
             >缩放 · {{ Math.round(zoom * 100) }}%<input
               type="range"
@@ -590,9 +654,14 @@ onBeforeUnmount(() => {
               v-model.number="quality"
           /></label>
           <div v-if="localHost" class="background">
-            <h3><Film />后台视频</h3>
-            <p>{{ leaving ? "正在结束旧任务，请关闭旧选择框。" : !ip ? "先连接无线设备。离线预览请用顶部「选择视频」。" : active ? "请先停止浏览器投屏。" : "从 Windows 选择视频。关闭浏览器后仍可播放，请保留服务窗口。" }}</p>
-            <button class="outline" :disabled="!ip || active || pending || switching || leaving" @click="background('start')">选择视频并后台播放</button>
+            <h3><Film />后台串流</h3>
+            <p>{{ leaving ? "正在结束旧任务，请关闭旧选择框。" : !ip ? "先连接无线设备。离线预览请用顶部「选择视频」。" : active ? "请先停止浏览器投屏。" : "在 Windows 重新选择文件或确认采集。关闭浏览器后继续投屏，请保留服务窗口。" }}</p>
+            <fieldset class="bgSources" :disabled="!ip || active || pending || switching || leaving">
+              <button @click="background('start', undefined, 'picture')"><ImageIcon />图片 / GIF</button>
+              <button @click="background('start')"><Film />视频</button>
+              <button @click="background('start', undefined, 'screen')"><Monitor />整个主屏幕</button>
+              <button @click="background('start', undefined, 'camera')"><Camera />摄像头</button>
+            </fieldset>
             <p v-if="job?.status && !leaving" role="status">{{ job.status }}</p>
           </div>
         </section>
@@ -601,6 +670,12 @@ onBeforeUnmount(() => {
   </div>
 </template>
 <style scoped>
+.keyed {background:repeating-conic-gradient(#585858 0 25%,#383838 0 50%) 0/24px 24px}
+.picking {cursor:crosshair}
+.chroma {background:var(--surface);border-radius:10px;padding:2px 12px;margin-bottom:10px}
+.chroma button[aria-pressed=true] {color:var(--accent);background:var(--wash)}
+.chroma .castRow {margin:6px 0}
+.chroma p {color:var(--quiet)}
 .cast header {height:auto;background:transparent;border:0;padding:0}
 .cast header p {margin:6px 0 0;color:var(--quiet)}
 .cast .sources :is(.selected,[aria-pressed=true]) {color:var(--accent);background:var(--wash);border-color:var(--accent)}
@@ -608,7 +683,8 @@ onBeforeUnmount(() => {
 .cast .slider input {margin:0}
 .cast .background {border-top:1px solid var(--line);padding-top:18px;margin-top:18px}
 .cast .background p {color:var(--quiet)}
-.cast .background button {width:100%}
+.cast .bgSources {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;border:0;padding:0;margin:0;min-width:0}
+.cast .background button {width:100%;justify-content:center}
 .cast input {accent-color:var(--primary-fill)}
 .cast .screen p {max-width:240px;padding:0 10px}
 .cast .castRow .primary {flex:1;min-height:40px}

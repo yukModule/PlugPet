@@ -15,6 +15,11 @@ export async function bridge<T>(op: string, args: object = {}): Promise<T> {
   return data;
 }
 export type Port = { name: string; shared: boolean };
+export function preferredPort(ports: Port[], verified: string) {
+  return (ports.find(p => p.name === verified) ||
+    ports.find(p => p.shared && p.name !== "COM1") ||
+    ports.find(p => p.name !== "COM1") || ports[0])?.name || "";
+}
 export async function sharedPort(name: string) {
   const { lease } = await bridge<{ lease: string }>("open", { port: name });
   return streamPort(
@@ -132,17 +137,27 @@ export async function channel(
   const key = await deviceKey(ip);
   const url = "http://" + ip + "/" + endpoint;
   return async function request(data: Uint8Array<ArrayBuffer>) {
-    const signal = AbortSignal.timeout(endpoint === "files" ? 20000 : 4500);
+    const timeout = endpoint === "files" ? 20000 : 4500;
     const options = {
-      signal,
       cache: "no-store",
       credentials: "omit",
       redirect: "error",
     } as const;
-    const challenge = await fetch(url, options);
-    if (!challenge.ok)
-      throw Error("请确认设备已通过 USB 配对并升级到 相应版本固件");
-    const aad = await challenge.arrayBuffer();
+    // A fresh GET is safe to repeat. Never replay an uncertain command POST.
+    async function handshake() {
+      const challenge = await fetch(url, {...options, signal: AbortSignal.timeout(timeout)});
+      if (!challenge.ok) throw Error("设备握手失败 HTTP " + challenge.status + "，请检查配对和固件");
+      return challenge.arrayBuffer();
+    }
+    const aad = await handshake().catch(async (error) => {
+      if (!(error instanceof TypeError || error?.name === "TimeoutError")) throw error;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      try { return await handshake(); }
+      catch (e) {
+        if (!(e instanceof TypeError || (e as Error)?.name === "TimeoutError")) throw e;
+        throw Error(ip + " 无线握手失败，请检查局域网权限。若 USB 显示设备在线，请复位设备再连接");
+      }
+    });
     if (aad.byteLength !== 16) throw Error("设备响应异常");
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const body = await crypto.subtle.encrypt(
@@ -152,9 +167,10 @@ export async function channel(
     );
     const response = await fetch(url, {
       ...options,
+      signal: AbortSignal.timeout(timeout),
       method: "POST",
       body: new Blob([iv, body], { type: "text/plain" }),
-    });
+    }).catch(() => { throw Error(ip + " 无线应答中断，命令可能已执行，请先检查设备状态"); });
     if (response.status === 403)
       throw Error("配对失效或其他窗口正在连接，请关闭其他连接或重新 USB 配对");
     if (!response.ok) throw Error("设备忙或不支持此命令");
@@ -176,7 +192,7 @@ export async function wirelessPort(ip: string) {
     const data = new TextEncoder().encode(line);
     if (data.length > 511 || /[\r\n\0]/.test(line))
       throw Error("无线指令限单行 511 字节");
-    if (/^net:/.test(line) && !/^net:(status$|scan$|clock,|rotate,|mirror,)/.test(line))
+    if (/^net:/.test(line) && !/^net:(status$|scan$|clock,|rotate,|mirror,|brightness,)/.test(line))
       throw Error("配网和配对请使用 USB");
     return request(data);
   }

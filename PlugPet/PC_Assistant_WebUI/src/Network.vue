@@ -1,17 +1,21 @@
 <script setup lang="ts">
 import {version as webVersion, available, channel as webChannel, working, note as updateNote, install, checkUpdate, hasBackup, releases} from "./webUpdate";
 import Files from "./Files.vue";
+import { listReleases } from "./releases";
 import { bridge, localHost } from "./bridge";
 import { ref, computed, watch, onUnmounted } from "vue";
-import { Wifi, Monitor, ArrowUp, Clock3, UploadCloud, RefreshCw, Usb } from "lucide-vue-next";
+import { Download, HardDrive, Wifi, Monitor, ArrowUp, Clock3, UploadCloud, RefreshCw, Usb } from "lucide-vue-next";
 const props = defineProps<{
+  backupStatus: string;
+  transferring: boolean;
+  portName: string;
   wireless: boolean;
   busy: boolean;
   visible: boolean;
   connected: boolean;
   send: (s: string) => Promise<void>;
 }>();
-defineEmits(["connect", "wireless", "disconnect"]);
+defineEmits(["backup", "connect", "wireless", "disconnect"]);
 const searching = ref(false),
   devices = ref<{ ip: string; id: string }[]>([]);
 async function discover() {
@@ -71,6 +75,26 @@ async function send(s: string) {
     message.value = String(e);
   }
 }
+const brightness = computed(() => Number(state.value[15]));
+const draftLevel = ref<number>();
+const savingLevel = ref(false);
+const levelError = ref("");
+let levelTimer = 0;
+function finishLevel(error = "") {
+  clearTimeout(levelTimer);
+  savingLevel.value = false;
+  draftLevel.value = undefined;
+  levelError.value = error;
+}
+function setLevel(level: number) {
+  if (level === brightness.value) return finishLevel();
+  draftLevel.value = level;
+  savingLevel.value = true;
+  levelError.value = "";
+  levelTimer = window.setTimeout(() => finishLevel("未收到亮度确认，请重试"),6500);
+  void send("brightness," + level);
+}
+onUnmounted(() => clearTimeout(levelTimer));
 const mirror = computed(() => Number(state.value[13]));
 const mirrorMode = computed(() => Number(state.value[14]));
 const mirrorChoices = ["none","x","y","xy","auto"];
@@ -100,6 +124,7 @@ function rotate(angle: number) {
 onUnmounted(() => clearTimeout(rotationTimer));
 function receive(s: string) {
   if (s === "net:error,rotation" || s === "net:error,mirror") finishRotation("设备保存失败，请重试");
+  if (s === "net:error,brightness") finishLevel("设备保存亮度失败");
   const v = s.split(",");
   if (v[0] === "net:state") {
     if (!state.value.length) {
@@ -107,6 +132,7 @@ function receive(s: string) {
       auto.value = v[7] === "1";
     }
     state.value = v;
+    if (savingLevel.value && draftLevel.value === brightness.value) finishLevel();
     if (rotating.value !== undefined && (rotation.value === rotating.value || 1000 + mirrorMode.value === rotating.value)) finishRotation();
     if (v[1] === "online") {
       if (message.value === "正在连接，请稍候") message.value = "已连接";
@@ -166,10 +192,17 @@ watch(
   { immediate: true },
 );
 const root = ref<HTMLElement>();
+const tabs = [
+  { id:"connect", title:"设备连接", icon:Wifi },
+  { id:"display", title:"显示与时间", icon:Monitor },
+  { id:"storage", title:"备份与存储", icon:HardDrive },
+  { id:"ota", title:"固件升级", icon:UploadCloud },
+  { id:"web", title:"WebUI 更新", icon:RefreshCw },
+];
+const tab = ref("connect");
 function jump(id:string) {
-  const page = root.value;
-  const el = page?.querySelector('[data-section="'+id+'"]');
-  if (page && el) page.scrollTop += el.getBoundingClientRect().top - page.getBoundingClientRect().top - 70;
+  tab.value = id;
+  if (root.value) root.value.scrollTop = 0;
 }
 defineExpose({ receive, jump });
 ip.value = localStorage.getItem("plugpet.ota.ip") || "";
@@ -178,7 +211,11 @@ watch(
   () => {
     clearInterval(timer);
     if (!props.connected) {
+      clearTimeout(timeout);
+      scanning.value=false;
+      aps.value=[];
       finishRotation();
+      finishLevel();
       state.value = [];
       pending.value = "";
       password.value = "";
@@ -186,7 +223,7 @@ watch(
     if (props.visible && props.connected) {
       void send("status");
       timer = window.setInterval(() => {
-        if (!scanning.value && !uploading.value) void send("status");
+        if (!props.transferring && !scanning.value && !uploading.value) void send("status");
       }, 5000);
     }
   },
@@ -195,15 +232,20 @@ onUnmounted(() => {
   clearTimeout(timeout);
   clearInterval(timer);
 });
-function scan() {
+async function scan() {
   scanning.value = true;
   aps.value = [];
   message.value = "正在扫描附近的 2.4 GHz 网络…";
   timeout = window.setTimeout(() => {
     scanning.value = false;
-    message.value = "扫描超时，请检查固件版本";
+    message.value = "扫描超时，请检查 " + (props.portName || "USB") + " 是否连接到桌宠";
   }, 15000);
-  void send("scan");
+  try { await props.send("net:scan"); }
+  catch (e) {
+    clearTimeout(timeout);
+    scanning.value=false;
+    message.value=String(e);
+  }
 }
 function join() {
   const n = encoder.encode(ssid.value),
@@ -229,6 +271,10 @@ function pair() {
 function forget() {
   if (confirm("忘记设备保存的所有 Wi-Fi 网络？")) void send("forget");
 }
+function firmwareLabel(raw = "") {
+  return raw.replace(/^ppnet-([0-9]{6})$/, "$1");
+}
+const supportsFiles = computed(() => /^ppnet-(?:3\.|[0-9]{6}$)/.test(state.value[10] || ""));
 const channel = ref("main"), downloading = ref(false), releaseNote = ref("");
 function changeChannel() {
   file.value = undefined;
@@ -241,13 +287,21 @@ async function fetchFirmware() {
   try {
     if (!crypto.subtle) throw Error("请通过本机 127.0.0.1 打开 WebUI");
     const repo = "yukModule/PlugPet";
-    const response = await fetch("https://api.github.com/repos/"+repo+"/releases?per_page=100", {
-      signal: AbortSignal.timeout(15000), cache: "no-store"
-    });
-    if (!response.ok) throw Error("GitHub 查询失败 HTTP "+response.status);
-    type Release = { tag_name:string; draft:boolean; prerelease:boolean; published_at:string;
-      assets:{name:string; size:number; digest:string}[] };
-    const releases: Release[] = await response.json();
+    if (channel.value === "bundle") {
+      releaseNote.value = "正在校验随包固件…";
+      const response = await fetch("/bundled-firmware", {
+        method:"POST", headers:{"X-PlugPet":"1"}, body:"{}", signal:AbortSignal.timeout(8000)
+      });
+      if (!response.ok) throw Error(response.status === 404 ? "请重启新版 PlugPetWeb 服务" :
+        (await response.json()).error || "读取随包固件失败");
+      const data = await response.arrayBuffer();
+      const id = new TextDecoder().decode(data.slice(48,80)).split("\0")[0];
+      if (!id.startsWith("ppnet-")) throw Error("随包固件格式无效");
+      file.value = new File([data],id+".bin");
+      releaseNote.value = "随包固件 " + id + " · SHA-256 已验证，未查询线上版本";
+      return;
+    }
+    const releases = await listReleases();
     const latest = (branch: string) => releases.filter(r => !r.draft && r.prerelease === (branch==="pre") &&
       r.tag_name.startsWith("firmware-"+branch+"-") && /^[a-zA-Z0-9._-]+$/.test(r.tag_name))
       .sort((a,b)=>b.published_at.localeCompare(a.published_at))[0];
@@ -270,9 +324,9 @@ async function fetchFirmware() {
     if (!version.startsWith("ppnet-")) throw Error("固件不支持 OTA");
     file.value = new File([data],release.tag_name+".bin");
     const number = release.tag_name.replace(/^firmware-(main|pre)-/, "");
-    releaseNote.value = (channel.value === "main" ? "正式版 " : release === stable ? "预览版与正式版相同 " : "预览版 ") + number + " · " + version + " · SHA-256 已验证";
+    releaseNote.value = (channel.value === "main" ? "正式版 " : release === stable ? "预览版与正式版相同 " : "预览版 ") + number + (firmwareLabel(version) === number ? "" : " · " + firmwareLabel(version)) + " · SHA-256 已验证";
   } catch(e) {
-    releaseNote.value = String(e)+"。可切换到本地 BIN。";
+    releaseNote.value = (e instanceof Error ? e.message : String(e)) + (localHost && channel.value !== "bundle" ? "。可选择随包固件或本地 BIN。" : "。可切换到本地 BIN。");
   } finally { downloading.value=false; }
 }
 const otaNote = ref("");
@@ -427,13 +481,6 @@ async function flashUsb() {
 <template>
   <div ref="root" class="modal toolPage net">
     <div class="wrap">
-      <div class="quickNav">
-        <button @click="jump('connect')"><Wifi />连接设备</button>
-        <button @click="jump('display')"><Monitor />显示与时间</button>
-        <button @click="jump('usb')"><Usb />有线烧录</button>
-        <button @click="jump('web')"><RefreshCw />WebUI 更新</button>
-        <button @click="jump('ota')"><UploadCloud />无线升级</button>
-      </div>
       <header data-section="connect">
         <div>
           <small>ESP32-S3　/　2.4 GHz</small>
@@ -450,15 +497,24 @@ async function flashUsb() {
           }}</span>
         </div>
         <button
-          class="primary"
+          :disabled="busy || transferring || flashing || uploading" class="primary"
           @click="connected ? send('status') : $emit('connect')"
         >
-          <Usb />{{ connected ? "刷新状态" : "连接设备" }}
+          <RefreshCw v-if="connected" /><Usb v-else />{{ connected ? "刷新状态" : "连接 USB" }}
         </button>
       </header>
-      <section class="lan">
+      <nav class="quickNav" aria-label="网络与系统分区">
+        <button v-for="item in tabs" :key="item.id" :aria-pressed="tab===item.id"
+          :disabled="transferring" @click="jump(item.id)">
+          <component :is="item.icon" />{{ item.title }}
+        </button>
+      </nav>
+      <p v-if="message && (tab==='connect' || tab==='ota' || tab==='display')" role="status" class="notice">{{ message }}</p>
+      <div v-show="tab==='connect'" class="columns">
+        <div class="stack">
+        <section class="lan">
         <h3>
-          <Wifi />局域网连接 <small v-if="state[10]">{{state[10]}}</small>
+          <Wifi />局域网连接 <small v-if="state[10]">{{firmwareLabel(state[10])}}</small>
           <button
             v-if="localHost && !connected"
             :disabled="searching || busy"
@@ -468,12 +524,15 @@ async function flashUsb() {
           </button>
         </h3>
         <div v-if="connected" class="netRow">
-          <strong>{{ wireless ? "无线 · " + ip : "USB 已连接" }}</strong>
+          <strong>{{ wireless ? "无线 · " + ip : (portName || "USB") + " 已连接" }}</strong>
           <span>{{
             wireless
               ? "工作区和终端已切换至 Wi-Fi"
               : "完成配网和 USB 配对后，断开 USB 连接即可使用无线控制。"
           }}</span>
+          <button v-if="!wireless" class="outline" :disabled="busy || uploading || flashing" @click="pair">
+            {{ paired ? "重新配对" : "USB 配对" }}
+          </button>
           <button :disabled="busy || uploading" @click="$emit('disconnect')">
             断开连接
           </button>
@@ -501,7 +560,7 @@ async function flashUsb() {
             <span>{{
               paired
                 ? "使用本浏览器保存的 USB 配对密钥"
-                : "首次使用，请先连接 USB 并在下方配对"
+                : "首次使用，请先连接 USB 并配对"
             }}</span>
           </form>
         </template>
@@ -513,7 +572,7 @@ async function flashUsb() {
         <div class="netRow">
           <button
             :disabled="
-              !wireless || !state[10]?.startsWith('ppnet-3.') || profileBusy
+              !wireless || !supportsFiles || profileBusy
             "
             @click="profile(true)"
           >
@@ -531,25 +590,22 @@ async function flashUsb() {
           >
         </div>
       </section>
-      <Files v-if="wireless && state[10]?.startsWith('ppnet-3.')" :ip="ip" />
-      <p v-else-if="wireless">无线 TF 卡和 Monitor 需要 ppnet-3.0 固件。</p>
-      <p role="status">{{ message }}</p>
-      <div class="columns">
+        </div>
         <section>
           <h3>
             <Wifi />Wi-Fi
             <button
-              :disabled="!connected || wireless || scanning"
+              :disabled="!connected || busy || uploading || scanning"
               @click="scan"
             >
-              <RefreshCw />扫描
+              <RefreshCw />{{ scanning ? "扫描中…" : "扫描" }}
             </button>
           </h3>
           <p v-if="wireless">更换网络或重新配对请使用 USB。</p>
-          <fieldset :disabled="!connected || wireless || uploading">
+          <p v-if="!connected">请先连接桌宠，再由 ESP32 扫描附近的 Wi-Fi。</p>
             <div class="list">
               <button
-                v-for="ap in aps"
+                v-for="ap in aps" :disabled="wireless || uploading"
                 :key="ap.name"
                 @click="
                   ssid = ap.name;
@@ -561,6 +617,7 @@ async function flashUsb() {
                 >
               </button>
             </div>
+          <fieldset :disabled="!connected || wireless || uploading">
             <label
               >网络名称<input v-model="ssid" placeholder="扫描选择或手动输入"
             /></label>
@@ -585,9 +642,21 @@ async function flashUsb() {
             <button @click="forget">忘记全部网络</button>
           </fieldset>
         </section>
-        <div>
-          <section data-section="display">
-            <h3><Monitor />显示屏方向</h3>
+      </div>
+      <div v-show="tab==='display'" class="columns">
+        <section data-section="display">
+            <h3><Monitor />显示屏</h3>
+            <fieldset class="brightness" :disabled="!connected || busy || uploading || flashing || savingLevel || !Number.isFinite(brightness)">
+              <label for="lcd-level">画面亮度 · {{ draftLevel ?? (brightness || 100) }}%</label>
+              <button :disabled="brightness === 100" @click="setLevel(100)">恢复默认</button>
+              <input id="lcd-level" type="range" min="30" max="200" step="5"
+                :value="draftLevel ?? (brightness || 100)"
+                @input="draftLevel = ($event.target as HTMLInputElement).valueAsNumber"
+                @change="setLevel(($event.target as HTMLInputElement).valueAsNumber)" />
+            </fieldset>
+            <p role="status">{{ levelError || (savingLevel ? "正在保存亮度…" :
+              connected && state.length && !brightness ? "请升级固件以启用亮度调节" :
+              "100% 为原图，调高可提亮暗部，保留纯黑。松开后自动保存。") }}</p>
             <div class="angles" role="group" aria-label="顺时针旋转">
               <button v-for="angle in angles" :key="angle"
                 :aria-pressed="rotation === angle"
@@ -606,7 +675,7 @@ async function flashUsb() {
             <p role="status">{{ !connected ? "连接设备后可设置屏幕方向" :
               rotationError || (rotating !== undefined ? "正在保存…" :
               rotation !== undefined ? "顺时针 " + rotation + "° · " + (mirrorMode === 4 ? "镜像跟随配置" : "自定义镜像") + " · 重启保留" :
-              state.length ? "请升级至 ppnet-3.2 或更高版本" : "正在读取方向…") }}</p>
+              state.length ? "请升级设备固件以启用屏幕方向设置" : "正在读取方向…") }}</p>
           </section>
           <section>
             <h3><Clock3 />日期与时间</h3>
@@ -632,7 +701,66 @@ async function flashUsb() {
               {{ state[8] === "1" ? "网络已校时" : "尚未网络同步" }}
             </fieldset>
           </section>
-          <section data-section="usb">
+      </div>
+      <div v-show="tab==='storage'" class="stack">
+        <section class="backup">
+          <div>
+            <h3><Download />设备配置备份</h3>
+            <p>通过 UART 或 Wi-Fi 从设备读取 config.txt，包含触摸事件、阈值和资源索引。不会修改工作区草稿，也不包含素材或 Wi-Fi 密码。</p>
+            <small role="status">{{ transferring ? backupStatus : !connected ? "请先连接设备" : backupStatus || "保存为 device-backup.txt" }}</small>
+          </div>
+          <button class="primary" :disabled="!connected || transferring || busy || uploading || flashing" @click="$emit('backup')">
+            <Download />{{ transferring ? "读取中…" : "备份设备配置" }}
+          </button>
+        </section>
+        <div :inert="transferring">
+          <Files v-if="wireless && supportsFiles" :ip="ip" />
+      <p v-else-if="wireless">请升级设备固件以启用无线 TF 卡和 Monitor。</p>
+          <section v-else>
+            <h3><HardDrive />TF 卡资源</h3>
+            <p>通过 Wi-Fi 浏览和同步素材，配置文件单独读写。使用读卡器时可在工作区直接写卡。</p>
+            <button @click="jump('connect')">前往设备连接</button>
+          </section>
+        </div>
+      </div>
+      <div v-show="tab==='ota'" class="columns">
+        <section class="ota" data-section="ota">
+            <h3><UploadCloud />无线升级</h3>
+            <div class="pairRow">
+              <div>
+                <strong>{{ paired ? "已保存配对密钥" : "尚未配对" }}</strong>
+                <small>{{ firmwareLabel(state[10]) || "未读取设备版本" }} {{ state[11] }}</small>
+              </div>
+              <button v-if="wireless" class="outline" :disabled="busy || uploading" @click="$emit('disconnect')">断开无线</button>
+              <button v-else-if="connected" class="outline" :disabled="busy || uploading || flashing" @click="pair">{{ paired ? "重新配对" : "USB 配对" }}</button>
+              <button v-else-if="!paired" class="outline" :disabled="busy || flashing" @click="$emit('connect')">连接 USB</button>
+            </div>
+            <label>设备 IP
+              <input v-model.trim="ip" :readonly="wireless || uploading" placeholder="192.168.1.100" />
+            </label>
+            <div class="sourceRow">
+              <label>固件来源
+                <select v-model="channel" @change="changeChannel" :disabled="uploading || downloading">
+                  <option value="main">正式版 · main</option>
+                  <option value="pre">预览版 · pre</option>
+                  <option v-if="localHost" value="bundle">随包固件 · 离线</option>
+                  <option value="local">本地 BIN</option>
+                </select>
+              </label>
+              <button v-if="channel !== 'local'" class="outline" :disabled="downloading || uploading" @click="fetchFirmware">
+                {{ downloading ? "获取中…" : file ? "重新获取" : channel === "bundle" ? "读取随包固件" : "获取最新固件" }}
+              </button>
+              <input v-else aria-label="本地 BIN" :disabled="uploading" type="file" accept=".bin"
+                @change="file = ($event.target as HTMLInputElement).files?.[0]" />
+            </div>
+            <div v-if="releaseNote" role="status" class="result">{{ releaseNote }}</div>
+            <progress v-if="uploading" :value="progress" max="100" />
+            <div v-if="otaNote || blocked" role="status">{{ otaNote || blocked }}</div>
+            <button class="primary" :disabled="!!blocked || uploading" @click="upload">
+              {{ uploading ? "正在升级 · " + progress + "%" : "上传固件并重启" }}
+            </button>
+          </section>
+        <section data-section="usb">
             <h3><Usb />有线烧录</h3>
             <p v-if="!localHost">请用 Start_WebUI.bat 打开本机 127.0.0.1 页面。</p>
             <template v-else>
@@ -658,7 +786,9 @@ async function flashUsb() {
               <small>若停在 Connecting，按住 BOOT，点按 RESET 后松开 BOOT。</small>
             </template>
           </section>
-          <section class="ota" data-section="web">
+      </div>
+      <div v-show="tab==='web'">
+        <section class="ota" data-section="web">
             <h3><RefreshCw />WebUI 更新 · {{ webVersion }}</h3>
             <template v-if="localHost">
               <div class="sourceRow">
@@ -678,53 +808,39 @@ async function flashUsb() {
             <small v-else>请在服务所在电脑通过 127.0.0.1 打开更新功能。</small>
             <a :href="releases" target="_blank" rel="noopener" style="color:var(--accent)">下载完整包（含服务程序） ↗</a>
           </section>
-          <section class="ota" data-section="ota">
-            <h3><UploadCloud />无线升级</h3>
-            <div class="pairRow">
-              <div>
-                <strong>{{ paired ? "已保存配对密钥" : "尚未配对" }}</strong>
-                <small>{{ state[10] || "未读取设备版本" }} {{ state[11] }}</small>
-              </div>
-              <button v-if="wireless" class="outline" :disabled="busy || uploading" @click="$emit('disconnect')">断开无线</button>
-              <button v-else-if="connected" class="outline" :disabled="busy || uploading || flashing" @click="pair">{{ paired ? "重新配对" : "USB 配对" }}</button>
-              <button v-else-if="!paired" class="outline" :disabled="busy || flashing" @click="$emit('connect')">连接 USB</button>
-            </div>
-            <label>设备 IP
-              <input v-model.trim="ip" :readonly="wireless || uploading" placeholder="192.168.1.100" />
-            </label>
-            <div class="sourceRow">
-              <label>固件来源
-                <select v-model="channel" @change="changeChannel" :disabled="uploading || downloading">
-                  <option value="main">正式版 · main</option>
-                  <option value="pre">预览版 · pre</option>
-                  <option value="local">本地 BIN</option>
-                </select>
-              </label>
-              <button v-if="channel !== 'local'" class="outline" :disabled="downloading || uploading" @click="fetchFirmware">
-                {{ downloading ? "获取中…" : file ? "重新获取" : "获取最新固件" }}
-              </button>
-              <input v-else aria-label="本地 BIN" :disabled="uploading" type="file" accept=".bin"
-                @change="file = ($event.target as HTMLInputElement).files?.[0]" />
-            </div>
-            <div v-if="releaseNote" role="status" class="result">{{ releaseNote }}</div>
-            <progress v-if="uploading" :value="progress" max="100" />
-            <div v-if="otaNote || blocked" role="status">{{ otaNote || blocked }}</div>
-            <button class="primary" :disabled="!!blocked || uploading" @click="upload">
-              {{ uploading ? "正在升级 · " + progress + "%" : "上传固件并重启" }}
-            </button>
-          </section>
-        </div>
       </div>
     </div>
   </div>
 </template>
 <style scoped>
-.quickNav {display:flex;gap:5px;position:sticky;top:-12px;z-index:3;padding:6px;margin:0 0 14px;background:var(--pane);border:1px solid var(--line);border-radius:12px;overflow:auto}
-.quickNav button {flex:1;font-size:13px}
-.quickNav svg {color:var(--accent)}
-[data-section] {scroll-margin-top:70px}
+.net {container-type:inline-size}
+.quickNav {display:flex;gap:4px;padding:5px;margin:14px 0 20px;background:var(--pane);border:1px solid var(--line);border-radius:12px;overflow:auto}
+.quickNav button {flex:1;white-space:nowrap;background:transparent;color:var(--quiet);padding:12px 10px;border-radius:8px}
+.quickNav button:hover {background:var(--surface);color:inherit}
+.quickNav button[aria-pressed=true] {background:var(--wash);color:var(--accent);box-shadow:inset 0 -2px var(--accent)}
+.stack {display:grid;gap:16px;min-width:0}
+.backup {display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.backup div {flex:1 1 360px}
+.notice {padding:10px 16px;background:var(--wash);border-radius:10px}
+header h2 {overflow-wrap:anywhere;font-size:22px}
+header > div,section {min-width:0}
+header {background:linear-gradient(105deg,var(--wash),var(--pane) 68%)}
+h3 {flex-wrap:wrap}
+.net .list button {margin:3px 0;background:var(--surface)}
+.net .list small {white-space:nowrap}
+.net .stack :deep(.card) {margin-top:0}
+.net .brightness input {padding:0;margin:4px 0;height:20px}
+@container (max-width: 790px) {
+  .wrap .columns {grid-template-columns:minmax(0,1fr)}
+  .wrap section,.wrap header {padding:16px}
+  .quickNav {flex-wrap:wrap}
+  .quickNav button {font-size:13px}
+}
 
 .angles {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.brightness {display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px;border:0;padding:0;margin:0;min-width:0}
+.brightness input {grid-column:1/-1;width:100%;padding:0;accent-color:var(--accent)}
+.brightness + p {margin-bottom:16px}
 .angles.mirrors {margin-top:10px; grid-template-columns:repeat(3,minmax(0,1fr))}
 .angles button {display:flex;flex-direction:column;align-items:center;gap:6px;margin:0;padding:10px 0;border:1px solid var(--line)}
 .net .angles button[aria-pressed=true] {color:var(--accent);border-color:var(--accent);background:var(--wash)}
@@ -744,9 +860,7 @@ async function flashUsb() {
 .ota .result { padding:10px 12px; border-radius:8px; background:var(--surface);color:var(--accent) }
 @container (max-width:310px) { .sourceRow button {width:100%} }
 
-.lan {
-  margin-top: 16px;
-}
+
 .netRow {
   display: flex;
   align-items: center;
@@ -765,7 +879,8 @@ async function flashUsb() {
   flex: 1;
 }
 .wrap {
-  max-width: 1120px;
+  box-shadow: none;
+  max-width: 1240px;
   margin: auto;
 }
 header,
@@ -808,9 +923,7 @@ header { height: auto; flex-wrap: wrap; }
   gap: 16px;
   align-items: start;
 }
-section + section {
-  margin-top: 16px;
-}
+
 fieldset {
   border: 0;
   padding: 0;
@@ -844,6 +957,7 @@ strong {
   text-overflow: ellipsis;
 }
 p {
+  font-size: 14px;
   min-height: 20px;
   line-height: 1.6;
 }
