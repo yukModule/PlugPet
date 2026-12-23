@@ -50,7 +50,7 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 - [release/sdcard/config.txt](release/sdcard/config.txt) 是发布工作副本，也是本地 PC 的 sdcard 母本。将 `release/sdcard/` 内的内容放到 FAT32 TF 卡根目录。资源路径相对卡根目录，编号取自配置段。动画 0–15，静态图和界面各 0–7。保留用户资源，挂载失败时不要自动格式化。
 - **本地 sdcard 同步**：每次制作素材、整理资源或调整配置后，除了写入设备，还必须把最终文件和配置按相同相对路径同步到本地 `release/sdcard/`（包括新增素材以及修改、删除后的目录状态）。不要只保存在浏览器草稿、临时目录、设备或 Wi-Fi 上传结果里。这样用户既可以把 `release/sdcard/` 全部内容直接拷到 TF 卡根目录，也可以在工作区选择这些素材通过 Wi-Fi 写卡。不得用旧模板或构建产物覆盖用户已有的资源修改。
 - UART0 使用 115200 8N1，调试建议以 LF 结尾。保留固定命令即时识别及静默提交机制，见 `line_ready_short()` 和 `input_task()`。握手 `cn:esp` → `bk:esp`。查询用 `cn:touch`、`cn:ram`、`sa:list`。
-- `sa:<编号>` 播动画，完整字段为 `sa:index,x,y,m,times,stop,clean,back`，省略中间参数时保留逗号。`su:<编号>` 显示界面，`ml:c`、`ml:k` 管理动态组件，`pl`、`ul` 管理缓存，`sr` 重读配置并重建资源。
+- `sa:<编号>` 播动画，完整字段为 `sa:index,x,y,m,times,stop,clean,back,ov`，省略中间参数时保留逗号。`su:<编号>,lv,ov,x,y` 显示界面，`pl:img,编号,x,y,w,h,镜像,ov` 显示图片；`ov=1` 保留已有画面并把新内容叠在最前，`ov=0` 替换原有各层。`clr:ui|anim|img|all` 只隐藏对应画面，保留缓存和动态组件。`ml:c`、`ml:k` 管理动态组件，`pl`、`ul` 管理缓存，`sr` 重读配置并重建资源。
 - 配套固件支持 `cfg:read` 回读配置、`cfg:begin/data/end` 分块写入配置、`cfg:web` 增量写入界面 TXT。保留备份、版本冲突检查、CRC32 和回读校验。超时后先回读。动画帧、图片、字体通过读卡器复制。历史 `DL_SD` 二进制上传流程已停用。
 - `[event]` 共 13 个事件，`ev:0..11` 按左、中、右分组，每组依次为 U、D、B、O，`ev:12` 为 `upSD`。每个事件最多 4 条动作，每条最多 80 字节。D 按下，U 抬起，B 等抬起且 D/U 的回包均完成后执行，O 在 B 完成后收尾。当前界面组件先于全局触摸事件响应。
 
@@ -61,6 +61,7 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 - PSRAM 动画缓存预算 6 MiB，优先淘汰非常驻、非当前播放的缓存。释放前解除 LVGL 引用。保持 `anim_load_pump()` 分片预加载，播放时复用内存帧。`[always]` 资源受保护，`ul:all` 还会清除所有动态组件。
 - **长动画播放**：WebUI 的 `src/media.ts` 和固件都允许最多 999 帧。不超过 64 帧且能放入动画缓存预算一半的动画会整段缓存；超过 64 帧或超出预算时只缓存首帧，其余帧用两块 PSRAM 缓冲流式读取，镜像在解码时应用。FAT32 TF 卡上的流式路径用一次目录索引和 FAT 连续簇映射，以 32 KB 内部 DMA 缓冲直读扇区，CRC32 用 `esp_rom_crc32_le`，首帧也走该路径；映射失败回退 VFS。排查卡顿时检查首帧后的缺帧/CRC 日志、TF 读取速度和帧间隔，并用实机 90 帧/240×240 场景验收。
 - **实时信号**：画布 `label` / `button` / `bar` / `arc` 可设 `signal=clock|cpu|ram|psram|flash|wifi`；`bar` / `arc` 用 0–100 百分比，文字和按钮用 `text` 模板（`{value}`、`{name}`）或时钟 `strftime` 格式，导入旧 `rtc=1` 转为 `clock`。信号定义集中在 `PC_Assistant_WebUI/src/signals.ts`，固件控件解析与刷新位于 `ESP_drive/main/main.c`，CPU 依赖 FreeRTOS 运行时间统计；新增信号须同步两端、文档和往返测试，并升级 `PlugPet/VERSION` 及发布清单。
+- **画面叠加与清除**：工作区指令编辑器支持 `clr:ui|anim|img|all`，只隐藏对应画面及动画冻结的叠加快照，不卸载缓存或动态 `ml`；`sa`、`pl:img`、`su` 的显式 `ov=1` 保留已有画面并把新内容叠在最前，`ov=0` 替换原有各层，省略 `ov` 的旧指令保持原图层规则。命令模型、解析、往返和校验集中在 `PC_Assistant_WebUI/src/commands.ts`，界面状态和错误提示在 `Workspace.vue`，设备合成与隐藏规则在 `ESP_drive/main/main.c`。编辑器的生成按钮始终显式写 `ov=0/1`；不要破坏旧指令兼容或让清除误删缓存。
 - **控件变换**：UI 段 `rotate=0..359`、`mirror=x|y|xy` 是单控件变换，绕图层名义框中心、先镜像再顺时针旋转，与系统屏幕旋转/镜像及动画素材镜像无关。WebUI 的 `Layer` 始终保存默认 `rotate:0, mirror:""`，导出只写非默认值；固件 `ui_part_t` 只保留按需分配的内部小结构 `ui_view_t *view`，其中保存隐藏原控件 `source`、实际显示的 `lv_img` 快照和 PSRAM 像素。实时信号仍写入 `source`，随后由 `ui_transforms_refresh()` 重拍，`ml` 移动/销毁和释放路径要同时处理两对象及像素。信号注册表也按需从 PSRAM 分配，避免压缩启动时的内部 RAM 导致 HTTP 服务无法创建。改解析或渲染时须补前端往返、非法值测试与真机各角度/镜像/动态信号验证，并升级两端版本。
 - **无线投屏显示**：无线投屏不提供叠加显示，投屏时暂时遮住桌宠，停止或断线后恢复；背景抠色只负责透明，透明区域在设备上按黑色合成。浏览器（`Cast.vue`）和 Windows 后台（`BackgroundCast.cs`）两条编码路径只在开启抠色时用 `chroma.ts` 生成 PPA0 和四级掩码，未抠色发送普通 JPEG。`network.c` 的 `network_cast` 只接受普通 JPEG / PPA0，不再解析或合成 PPA1，也不传入桌面帧。不要恢复叠加选项或全不透明掩码传输。
 

@@ -5,22 +5,26 @@
  * 图片控件与文本框的定位/镜像/播放；改配置后发送 "sr" 热重载，无需重编译。
  *
  * 串口指令（规范见 document/功能指令表.xlsx）：
- *   sa:<index>[,<x>,<y>,<m>,<times>,<stop>[,<back>]]
+ *   sa:<index>[,<x>,<y>,<m>,<times>,<stop>,<clean>[,<back>[,<ov>]]]
  *       index  动画索引（[anim:X]）
  *       x,y    本次播放位置；留空用配置默认值
  *       m      镜像：x / y / xy（留空不镜像）
  *       times  播放次数；0 或留空 = 无限循环
- *       stop   播完指定次数后：0=继续播放，1=停在最后一帧
+ *       stop   播完指定次数后的下一轮在第 N 帧暂停
+ *       clean  播完指定次数后的下一轮在第 N 帧清除（优先于 stop）
  *       back   非空（如 b）= 播完后串口返回 "sa:<index> over"
+ *       ov     1=保留已有画面并叠加（动画冻结上一帧为背景），0=替换；省略为旧规则
  *   sa:stop    停止动画（非常驻缓存释放，[always] 常驻缓存保留）
  *   sa:list    打印配置索引与缓存状态
  *   pl:<class>,<num>   预加载资源（class = anim|img|ui）
+ *   pl:img,<n>,x,y,w,h,m,ov  立即显示静态图片（空位置用配置，w/h=0 用原尺寸）
  *   ul:<class>,<num>   卸载资源；ul:all 卸载全部非常驻资源
+ *   clr:ui|anim|img|all  隐藏当前界面/动画/图片，不卸载缓存或动态组件
  *   cn:ram     查询 PSRAM 占用，应答 "bk:ram,<百分比>"
  *   cn:esp     握手，应答 "bk:esp"（兼容旧写法 "cn esp" -> "bk esp"）
  *   cfg:begin / cfg:data / cfg:end  校验并替换 TF 卡上的 config.txt
- *   su:<idx>[,<lv>]  显示描述型 UI；lv 0=动图下面（默认），1=动图上面
- *              （省略 lv 时用 [ui:idx] 的 lv=；界面之间互斥显示）
+ *   su:<idx>[,<lv>[,<ov>[,<x>,<y>]]]  显示描述型 UI；lv 0=动图下面（默认），1=动图上面
+ *              （省略 lv 时用 [ui:idx] 的 lv=；ov=1 保留已有画面并叠在最前，0=替换）
  *   ef:<0|1>,rtc  开关时钟和信号刷新（兼容旧 rtc=1 的 label）
  *   cn:rtc,<年>,<月>,<日>,<时>,<分>[,<秒>]  设置内部 RTC 时间
  *   sr         重新读取 config.txt
@@ -491,6 +495,7 @@ typedef struct {
 typedef enum {
     SYS_CMD_PLAY = 0,
     SYS_CMD_STOP,
+    SYS_CMD_CLEAR,          /* clr:ui|anim|img|all：只隐藏画面，不卸载资源 */
     SYS_CMD_RELOAD,
     SYS_CMD_LIST,
     SYS_CMD_PRELOAD,
@@ -510,8 +515,12 @@ typedef struct {
     sys_cmd_type_t type;
     int index;
     int x, y;                   /* INT_MIN = 使用配置默认值 */
+    int w, h;                   /* 运行时图片尺寸；0 = 原始/配置尺寸 */
     bool mirror_x;
     bool mirror_y;
+    bool overlay;               /* 保留上一画面并叠加到最前 */
+    bool overlay_set;           /* 显式给出叠加参数；省略时保持旧图层行为 */
+    bool show;                  /* pl:img 扩展参数：显示并调整图片，而非仅预载 */
     int times;                  /* 0 = 无限 */
     int stop_frame;             /* >=0：times 播完后的下一轮在该帧暂停 */
     int clean_frame;            /* >=0：times 播完后的下一轮在该帧清除 */
@@ -524,8 +533,13 @@ typedef struct {
     int lv;                     /* 0 = 动图下面，1 = 上面 */
     bool res_inverse;           /* ul:n,<class>,<num>：反选卸载 */
     int event_id;               /* [event] 索引 0..EVT_COUNT-1 */
+    uint8_t clear_mask;         /* SYS_CMD_CLEAR：要隐藏的画面层 */
     char ml_raw[SYS_ML_CMD_MAX];/* ml: 原始指令（在 sys_render 里解析/建控件） */
 } sys_cmd_t;
+
+#define CLEAR_MASK_ANIM 0x01u
+#define CLEAR_MASK_IMG  0x02u
+#define CLEAR_MASK_UI   0x04u
 
 /* ============================ 运行时状态 ============================ */
 static esp_lcd_panel_handle_t s_lcd_panel;
@@ -589,6 +603,11 @@ static bool s_uart_ready;
 /* LVGL */
 static lv_disp_t *s_lv_disp;
 static lv_obj_t *s_anim_img;        /* 当前动画的 lv_img 控件 */
+/* 叠加动画时冻结上一帧为整屏背景；仅按需分配 PSRAM。 */
+static uint16_t *s_overlay_pixels;
+static lv_img_dsc_t s_overlay_dsc;
+static lv_obj_t *s_overlay_img;
+static bool s_overlay_captured;
 static bool s_ui_dirty;
 static lv_obj_t *s_splash, *s_splash_logo, *s_splash_progress;
 static uint32_t s_splash_start, s_splash_last;
@@ -677,6 +696,9 @@ static void anim_stop_playing(bool hide);
 static void img_buf_release(img_buf_t *b);
 static void img_mirror_in_place(img_buf_t *b, bool mirror_x, bool mirror_y);
 static bool img_prepare(img_buf_t *b, int w, int h, bool mirror_x, bool mirror_y);
+static bool image_show_runtime(const sys_cmd_t *cmd);
+static void overlay_hide(void);
+static void composition_clear(void);
 static bool espimg_load(const char *path, img_buf_t *buf);
 static bool ui_part_refresh_view(ui_part_t *part);
 static void ui_part_apply_transform(ui_part_t *part, int rotate, int mirror,
@@ -705,7 +727,8 @@ static void ui_delete_parts(ui_cfg_t *u);
 static void ui_signal_registry_rebuild(void);
 static void ui_signal_refresh(bool force);
 static void ui_signal_tick(void);
-static void ui_show_index(int idx, bool lv_set, int lv);
+static void ui_show_index(int idx, bool lv_set, int lv, int x, int y,
+                          bool overlay, bool overlay_set);
 static void ui_log_mem(const char *what);
 static void lv_fs_selftest(void);
 static void event_apply(int ev_id);
@@ -779,6 +802,37 @@ static int parse_int_or(const char *s, int def)
 {
     long v;
     return parse_long(s, &v) ? (int)v : def;
+}
+
+static bool ascii_ieq(const char *a, const char *b);
+
+/* 逗号分字段；保留空字段（空坐标表示沿用默认位置）。 */
+static int split_csv(char *s, char **fields, int max)
+{
+    int n = 0;
+    fields[n++] = trim_ws(s);
+    for (char *p = s; *p != '\0' && n < max; p++) {
+        if (*p == ',') {
+            *p = '\0';
+            fields[n++] = trim_ws(p + 1);
+        }
+    }
+    return n;
+}
+
+static bool parse_switch(const char *s, bool *out)
+{
+    if (ascii_ieq(s, "1") || ascii_ieq(s, "on") || ascii_ieq(s, "true") ||
+        ascii_ieq(s, "yes") || ascii_ieq(s, "ov") || ascii_ieq(s, "overlay")) {
+        *out = true;
+        return true;
+    }
+    if (ascii_ieq(s, "0") || ascii_ieq(s, "off") || ascii_ieq(s, "false") ||
+        ascii_ieq(s, "no") || ascii_ieq(s, "n")) {
+        *out = false;
+        return true;
+    }
+    return false;
 }
 
 /* 十进制解析（parse_long 用 base=0，会把 "09" 当非法八进制） */
@@ -3102,7 +3156,98 @@ static void ui_signal_tick(void)
     ui_signal_refresh(false);
 }
 
-static void ui_show_index(int idx, bool lv_set, int lv)
+/* 把当前已渲染整屏复制到独立 PSRAM 像素，供叠加动画作为冻结底图。 */
+static bool overlay_capture(void)
+{
+    s_overlay_captured = false;
+    if (s_lv_disp == NULL || s_lcd_fb == NULL) {
+        return false;
+    }
+    ui_refresh();
+    lv_refr_now(s_lv_disp);
+    ui_flush_pending();
+    if (s_overlay_pixels == NULL) {
+        s_overlay_pixels = heap_caps_malloc(LCD_H_RES * LCD_V_RES * sizeof(uint16_t),
+                                            IMAGE_MEMORY_CAPS);
+        if (s_overlay_pixels == NULL) {
+            ESP_LOGW(TAG, "overlay: no PSRAM for %u byte backdrop",
+                     (unsigned)(LCD_H_RES * LCD_V_RES * sizeof(uint16_t)));
+            return false;
+        }
+    }
+    memcpy(s_overlay_pixels, s_lcd_fb, LCD_H_RES * LCD_V_RES * sizeof(uint16_t));
+    s_overlay_captured = true;
+    return true;
+}
+
+static void overlay_activate(void)
+{
+    if (!s_overlay_captured || s_overlay_pixels == NULL) {
+        return;
+    }
+    if (s_overlay_img == NULL) {
+        s_overlay_img = lv_img_create(lv_scr_act());
+        s_overlay_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+        s_overlay_dsc.header.always_zero = 0;
+        s_overlay_dsc.header.reserved = 0;
+        s_overlay_dsc.header.w = LCD_H_RES;
+        s_overlay_dsc.header.h = LCD_V_RES;
+        s_overlay_dsc.data_size = LCD_H_RES * LCD_V_RES * sizeof(uint16_t);
+        s_overlay_dsc.data = (const uint8_t *)s_overlay_pixels;
+        lv_img_set_src(s_overlay_img, &s_overlay_dsc);
+        lv_obj_set_pos(s_overlay_img, 0, 0);
+    } else {
+        lv_img_set_src(s_overlay_img, &s_overlay_dsc);
+    }
+    lv_obj_clear_flag(s_overlay_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_background(s_overlay_img);
+    lv_obj_invalidate(s_overlay_img);
+    s_overlay_captured = false;
+    ESP_LOGI(TAG, "overlay: backdrop frozen (%d/%d layers kept underneath)",
+             (int)SYS_MAX_UIS, (int)SYS_MAX_IMAGES);
+}
+
+static void overlay_hide(void)
+{
+    s_overlay_captured = false;
+    if (s_overlay_img != NULL) {
+        lv_obj_add_flag(s_overlay_img, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* 选择性地隐藏显示层；缓存、资源索引和动态组件都保留，便于再次显示。 */
+static void composition_clear_mask(uint8_t mask)
+{
+    if (mask & CLEAR_MASK_ANIM) {
+        overlay_hide();
+        if (s_anim_img != NULL) {
+            anim_stop_playing(true);
+        }
+    }
+    if (mask & CLEAR_MASK_UI) {
+        for (int i = 0; i < SYS_MAX_UIS; i++) {
+            if (s_cfg.uis[i].obj != NULL) {
+                lv_obj_add_flag(s_cfg.uis[i].obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+    if (mask & CLEAR_MASK_IMG) {
+        for (int i = 0; i < SYS_MAX_IMAGES; i++) {
+            if (s_cfg.images[i].obj != NULL) {
+                lv_obj_add_flag(s_cfg.images[i].obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+}
+
+/* 显式 ov=0 时替换画面：隐藏旧显示层，停止旧动画（不卸载缓存）。 */
+static void composition_clear(void)
+{
+    composition_clear_mask(CLEAR_MASK_ANIM | CLEAR_MASK_IMG | CLEAR_MASK_UI);
+}
+
+static void ui_show_index(int idx, bool lv_set, int lv, int x, int y,
+                          bool overlay, bool overlay_set)
 {
     if (!s_cfg.loaded || idx < 0 || idx >= SYS_MAX_UIS ||
         !s_cfg.uis[idx].valid) {
@@ -3121,25 +3266,39 @@ static void ui_show_index(int idx, bool lv_set, int lv)
         level = 0;
     }
 
-    /* 描述型界面互斥显示；旧 lab 只做显示（不影响别人） */
-    for (int i = 0; i < SYS_MAX_UIS; i++) {
-        ui_cfg_t *o = &s_cfg.uis[i];
-        if (i == idx || !o->valid || !o->from_file || o->obj == NULL) {
-            continue;
-        }
-        lv_obj_add_flag(o->obj, LV_OBJ_FLAG_HIDDEN);
-    }
-    lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
-
-    /* 图层：lv=1 在最前（动图上面）；lv=0 放到动图图层正下方。
-     * move_to_index 先摘除再插入，目标索引要按当前相对顺序修正。 */
-    if (level == 1) {
+    if (overlay_set && overlay) {
+        /* ov=1：保留其他控件（含运行中的动画），当前界面叠到最前。 */
+        lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(u->obj, x, y);
         lv_obj_move_foreground(u->obj);
-    } else if (s_anim_img != NULL) {
-        int32_t ai = (int32_t)lv_obj_get_index(s_anim_img);
-        int32_t ui_i = (int32_t)lv_obj_get_index(u->obj);
-        int32_t target = (ui_i < ai) ? ai - 1 : ai;
-        lv_obj_move_to_index(u->obj, target);
+    } else if (overlay_set) {
+        /* 显式 ov=0：替换画面；界面层独占显示，位置为扩展参数。 */
+        composition_clear();
+        lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(u->obj, x, y);
+        lv_obj_move_foreground(u->obj);
+    } else {
+        /* 旧 su:<idx>[,lv]：保持互斥界面与动图上下层旧行为。 */
+        overlay_hide();
+        for (int i = 0; i < SYS_MAX_UIS; i++) {
+            ui_cfg_t *o = &s_cfg.uis[i];
+            if (i == idx || !o->valid || !o->from_file || o->obj == NULL) {
+                continue;
+            }
+            lv_obj_add_flag(o->obj, LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(u->obj, 0, 0);
+
+        /* lv=1 在最前（动图上面）；lv=0 放到动图图层正下方。 */
+        if (level == 1) {
+            lv_obj_move_foreground(u->obj);
+        } else if (s_anim_img != NULL) {
+            int32_t ai = (int32_t)lv_obj_get_index(s_anim_img);
+            int32_t ui_i = (int32_t)lv_obj_get_index(u->obj);
+            int32_t target = (ui_i < ai) ? ai - 1 : ai;
+            lv_obj_move_to_index(u->obj, target);
+        }
     }
 
     ui_signal_refresh(s_rtc_enabled);
@@ -3149,10 +3308,11 @@ static void ui_show_index(int idx, bool lv_set, int lv)
     lv_refr_now(s_lv_disp);
     ui_flush_pending();
 
-    ESP_LOGI(TAG, "show ui[%d] '%s' (%d object(s), %s) lv=%d (%s animation)",
+    ESP_LOGI(TAG, "show ui[%d] '%s' (%d object(s), %s) lv=%d (%s animation) pos=(%d,%d) mode=%s",
              idx, u->name[0] != '\0' ? u->name : (u->from_file ? u->dir : u->lab),
              u->part_count, u->from_file ? "file" : "label",
-             level, level ? "above" : "below");
+             level, level ? "above" : "below", x, y,
+             !overlay_set ? "legacy" : overlay ? "overlay" : "replace");
     if (u->from_file && s_anim_img != NULL) {
         ESP_LOGI(TAG, "z-order: ui index=%u, anim index=%u (larger = front)",
                  (unsigned)lv_obj_get_index(u->obj),
@@ -3189,6 +3349,14 @@ static void ui_delete_dynamic(void)
         lv_obj_del(s_anim_img);
         s_anim_img = NULL;
     }
+    if (s_overlay_img != NULL) {
+        lv_obj_del(s_overlay_img);
+        s_overlay_img = NULL;
+    }
+    free(s_overlay_pixels);
+    s_overlay_pixels = NULL;
+    s_overlay_captured = false;
+    memset(&s_overlay_dsc, 0, sizeof(s_overlay_dsc));
     /* 上位机动态组件随配置重建一起清掉（对象挂在 scr 上，不会自动删） */
     ml_clear_all();
     for (int i = 0; i < SYS_MAX_IMAGES; i++) {
@@ -3250,6 +3418,64 @@ static bool image_build_one(int i)
     }
     ESP_LOGI(TAG, "image[%d] '%s' -> (%d,%d) %ux%u",
              i, im->name, x, y, im->buf.w, im->buf.h);
+    return true;
+}
+
+/* pl:img 扩展参数：重新读原图、按运行时尺寸/镜像缩放，显示在最前。
+ * 只在命令带扩展字段时调用，原本的 pl:img,<idx> 仍仅预载。 */
+static bool image_show_runtime(const sys_cmd_t *cmd)
+{
+    int i = cmd->res_num;
+    if (i < 0 || i >= SYS_MAX_IMAGES || !s_cfg.images[i].valid) {
+        ESP_LOGW(TAG, "pl:img,%d: invalid index", i);
+        return false;
+    }
+    image_cfg_t *im = &s_cfg.images[i];
+    if (im->obj != NULL) {
+        lv_obj_del(im->obj);
+        im->obj = NULL;
+    }
+    img_buf_release(&im->buf);
+    if (!cmd->overlay) {
+        composition_clear();
+    }
+
+    char path[SYS_PATH_MAX + 8];
+    image_resolve_path(im, path, sizeof(path));
+    if (!espimg_load(path, &im->buf)) {
+        ESP_LOGE(TAG, "image[%d] '%s' runtime load failed", i, im->name);
+        return false;
+    }
+    int w = cmd->w > 0 ? cmd->w : im->w;
+    int h = cmd->h > 0 ? cmd->h : im->h;
+    if (!img_prepare(&im->buf, w, h, cmd->mirror_x, cmd->mirror_y)) {
+        img_buf_release(&im->buf);
+        return false;
+    }
+    int bpp = img_buf_bpp(&im->buf);
+    im->dsc.header.cf = bpp == 3 ? LV_IMG_CF_TRUE_COLOR_ALPHA
+                                 : LV_IMG_CF_TRUE_COLOR;
+    im->dsc.header.always_zero = 0;
+    im->dsc.header.reserved = 0;
+    im->dsc.header.w = im->buf.w;
+    im->dsc.header.h = im->buf.h;
+    im->dsc.data_size = (uint32_t)im->buf.w * im->buf.h * (uint32_t)bpp;
+    im->dsc.data = im->buf.data;
+    im->obj = lv_img_create(lv_scr_act());
+    lv_img_set_src(im->obj, &im->dsc);
+    int px = cmd->x != INT_MIN ? cmd->x :
+             (im->x != INT_MIN ? im->x : (LCD_H_RES - (int)im->buf.w) / 2);
+    int py = cmd->y != INT_MIN ? cmd->y :
+             (im->y != INT_MIN ? im->y : (LCD_V_RES - (int)im->buf.h) / 2);
+    lv_obj_set_pos(im->obj, px, py);
+    lv_obj_move_foreground(im->obj);
+    lv_obj_invalidate(im->obj);
+    ESP_LOGI(TAG, "show img[%d] '%s' pos=(%d,%d) %ux%u mirror=%s%s%s",
+             i, im->name, px, py, im->buf.w, im->buf.h,
+             cmd->mirror_x ? (cmd->mirror_y ? "xy" : "x") :
+             (cmd->mirror_y ? "y" : "none"),
+             cmd->overlay ? " overlay" : " replace",
+             cmd->w > 0 || cmd->h > 0 ? " scaled" : "");
     return true;
 }
 
@@ -5219,6 +5445,11 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         return;
     }
     anim_cfg_t *a = &s_cfg.anims[idx];
+    bool captured_overlay = false;
+    if (cmd->overlay_set && cmd->overlay) {
+        /* 在任何缓存替换前拍下当前画面；新动画就绪后才冻结并显示。 */
+        captured_overlay = overlay_capture();
+    }
 
     /* 播放优先：放弃其它动画的后台预加载，避免内存/时间互相挤占 */
     if (s_anim_job.active && (s_anim_job.streaming || s_anim_job.idx != idx)) {
@@ -5279,6 +5510,10 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     for (int i = 0; i < count; i++) {
         fill_frame_dsc_from(active, i);
     }
+    if (cmd->overlay_set && !cmd->overlay) {
+        /* 先停止旧动画并隐藏旧层，再写入新播放状态（避免清掉刚设的 active）。 */
+        composition_clear();
+    }
 
     s_anim_frame_count = total_frames;
     s_cur_anim = idx;
@@ -5318,6 +5553,24 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         y = (LCD_V_RES - fh) / 2;
     }
 
+    if (cmd->overlay_set) {
+        if (cmd->overlay && captured_overlay) {
+            overlay_activate();
+            /* 旧画面已在底图里；隐藏旧控件，让新动画完整盖在上面。
+             * 实时时钟等信号仍继续更新隐藏控件，后续 su ov 可再次显示。 */
+            for (int i = 0; i < SYS_MAX_UIS; i++) {
+                if (s_cfg.uis[i].obj != NULL) {
+                    lv_obj_add_flag(s_cfg.uis[i].obj, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+            for (int i = 0; i < SYS_MAX_IMAGES; i++) {
+                if (s_cfg.images[i].obj != NULL) {
+                    lv_obj_add_flag(s_cfg.images[i].obj, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+        }
+    }
+
     lv_img_set_src(s_anim_img, &s_frame_dsc[0]);
     s_stream.mode = mode;
     if (count < a->frames) {
@@ -5337,13 +5590,14 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     s_next_tick = xTaskGetTickCount() + pdMS_TO_TICKS(a->interval_ms);
 
     ESP_LOGI(TAG, "play [%d] %s at (%d,%d): %d ms/frame, times=%d, stop=%d, clean=%d, "
-             "back=%d, cache=%s%s mirror=%s",
+             "back=%d, cache=%s%s mirror=%s mode=%s",
              idx, a->name, x, y, a->interval_ms,
              cmd->times, s_play_stop_frame, s_play_clean_frame,
              cmd->report_back,
              was_cached ? "reused" : "loaded",
              c->pinned ? ",pinned" : "",
-             mode == 0 ? "none" : (mode == 3 ? "xy" : (mode == 1 ? "x" : "y")));
+             mode == 0 ? "none" : (mode == 3 ? "xy" : (mode == 1 ? "x" : "y")),
+             !cmd->overlay_set ? "legacy" : cmd->overlay ? (captured_overlay ? "overlay" : "overlay-fallback") : "replace");
 }
 
 static void anim_tick(void)
@@ -5581,6 +5835,10 @@ static void cmd_preload(const sys_cmd_t *cmd)
         return;
     }
     case RES_CLASS_IMG: {
+        if (cmd->show) {
+            image_show_runtime(cmd);
+            break;
+        }
         if (n < 0 || n >= SYS_MAX_IMAGES || !s_cfg.images[n].valid) {
             ESP_LOGW(TAG, "pl:img,%d: invalid index", n);
             return;
@@ -5617,6 +5875,8 @@ static void cmd_preload(const sys_cmd_t *cmd)
 
 static void cmd_unload(const sys_cmd_t *cmd)
 {
+    /* 冻结底图只是屏幕副本，不属于任何可保留资源；卸载时一并隐藏。 */
+    overlay_hide();
     /* ul:n,<class>,<num>：反选卸载——保留指定资源，卸载其它所有非常驻资源 */
     if (cmd->res_inverse) {
         bool keep_anim = cmd->res_cls == RES_CLASS_ANIM;
@@ -6609,6 +6869,13 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
         ui_refresh();
         break;
 
+    case SYS_CMD_CLEAR:
+        composition_clear_mask(cmd->clear_mask);
+        ui_refresh();
+        ESP_LOGI(TAG, "clr: mask=0x%02x (layers hidden; caches kept)",
+                 cmd->clear_mask);
+        break;
+
     case SYS_CMD_PLAY:
         anim_start(cmd, false);
         break;
@@ -6626,7 +6893,8 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
         break;
 
     case SYS_CMD_SHOW_UI:
-        ui_show_index(cmd->index, cmd->lv_set, cmd->lv);
+        ui_show_index(cmd->index, cmd->lv_set, cmd->lv, cmd->x, cmd->y,
+                      cmd->overlay, cmd->overlay_set);
         break;
 
     case SYS_CMD_EF:
@@ -7022,16 +7290,19 @@ static int touch_input_init(void)
 static void print_help(void)
 {
     network_printf("\n----- sys commands -----\n");
-    network_printf("sa:<idx>[,x,y,m,times,stop,clean[,back]]\n");
+    network_printf("sa:<idx>[,x,y,m,times,stop,clean[,back[,ov]]]\n");
     network_printf("   m=x|y|xy mirror, times=0 infinite,\n");
     network_printf("   stop=N pause at frame N / clean=N clear at frame N after times,\n");
     network_printf("   back=b -> reply \"sa:<idx> over\" after times\n");
+    network_printf("   ov=1 keep current layers on top (anim freezes previous frame), 0 replace; omit=legacy\n");
     network_printf("pl:anim,<n> | pl:img,<n> | pl:ui,<n>       preload resource\n");
+    network_printf("pl:img,<n>,<x>,<y>,<w>,<h>,<m>,<ov>       show image (empty x/y=config, w/h=0 original)\n");
     network_printf("ul:anim,<n> | ul:img,<n> | ul:ui,<n> | ul:all   unload (incl. ml)\n");
+    network_printf("clr:ui | clr:anim | clr:img | clr:all    hide layers only (keep caches and ml)\n");
     network_printf("cn:lcd[,safe|fast] -> display stats | cn:ram -> bk:ram,<pct> | cn:esp -> bk:esp | cn:touch -> touch readings\n");
     puts("sd:info | sd:bench | sd:bench,deep");
     network_printf("cfg:read,<offset> | cfg:begin,<size>,<crc32> | cfg:data,<offset>,<hex> | cfg:end (TF text)\n");
-    network_printf("su:<idx>[,<lv>] show UI (lv 0=below anim / 1=above)\n");
+    network_printf("su:<idx>[,<lv>[,<ov>[,<x>,<y>]]] show UI; ov=1 keep+front, 0 replace; omit=legacy\n");
     network_printf("ef:1,rtc / ef:0,rtc RTC refresh\n");
     network_printf("cn:rtc,<y>,<m>,<d>,<h>,<mi>[,<s>] set RTC time\n");
     network_printf("ml:c,<num>,<kind>,(k=v,...),(mov),<lv>,<ak>  create/modify widget\n");
@@ -7042,7 +7313,7 @@ static void print_help(void)
 
 static void handle_sa_fields(char *arg, bool startup)
 {
-    char *f[8];
+    char *f[9];
     int nf = 0;
     f[nf++] = arg;
     for (char *p = arg; *p != '\0' && nf < (int)(sizeof(f) / sizeof(f[0])); p++) {
@@ -7138,6 +7409,13 @@ static void handle_sa_fields(char *arg, bool startup)
             cmd.report_back = true;
         }
     }
+    if (nf > 8) {
+        if (!parse_switch(f[8], &cmd.overlay)) {
+            ESP_LOGW(TAG, "bad sa overlay '%s' (0|1|ov)", f[8]);
+            return;
+        }
+        cmd.overlay_set = true;
+    }
     if (cmd.clean_frame >= 0 && cmd.stop_frame >= 0) {
         ESP_LOGW(TAG, "sa: stop and clean both given; only clean takes effect");
         cmd.stop_frame = -1;
@@ -7155,10 +7433,11 @@ static void handle_sa_fields(char *arg, bool startup)
     } else {
         queue_cmd(&cmd);
     }
-    ESP_LOGI(TAG, "cmd: sa:%ld x=%d y=%d m=%s%s times=%d stop=%d clean=%d back=%d",
+    ESP_LOGI(TAG, "cmd: sa:%ld x=%d y=%d m=%s%s times=%d stop=%d clean=%d back=%d overlay=%s",
              idx, cmd.x, cmd.y,
              cmd.mirror_x ? "x" : "", cmd.mirror_y ? "y" : "",
-             cmd.times, cmd.stop_frame, cmd.clean_frame, cmd.report_back);
+             cmd.times, cmd.stop_frame, cmd.clean_frame, cmd.report_back,
+             !cmd.overlay_set ? "legacy" : cmd.overlay ? "1" : "0");
 }
 
 /* pl:<class>,<num> / ul:<class>,<num> / ul:all */
@@ -7216,8 +7495,10 @@ static void handle_res_cmd(const char *arg, sys_cmd_type_t type)
     }
 
     if (cmd.res_cls != RES_CLASS_ALL) {
+        char *rf[8];
+        int rnf = num_s != NULL ? split_csv(num_s, rf, 8) : 0;
         long num;
-        if (num_s == NULL || !parse_long(num_s, &num) || num < 0) {
+        if (rnf == 0 || !parse_long(rf[0], &num) || num < 0) {
             ESP_LOGW(TAG, "missing/invalid num for '%s'", cls_s);
             print_help();
             return;
@@ -7229,14 +7510,66 @@ static void handle_res_cmd(const char *arg, sys_cmd_type_t type)
             return;
         }
         cmd.res_num = (int)num;
+        if (type == SYS_CMD_PRELOAD && cmd.res_cls == RES_CLASS_IMG && rnf > 1) {
+            if (rnf != 7) {
+                ESP_LOGW(TAG, "pl:img runtime wants idx,x,y,w,h,mirror,ov");
+                print_help();
+                return;
+            }
+            long v;
+            cmd.show = true;
+            if (rf[1][0] != '\0') {
+                if (!parse_long(rf[1], &v) || v < -240 || v >= 240) {
+                    ESP_LOGW(TAG, "bad image x '%s' (-240..239)", rf[1]);
+                    return;
+                }
+                cmd.x = (int)v;
+            }
+            if (rf[2][0] != '\0') {
+                if (!parse_long(rf[2], &v) || v < -240 || v >= 240) {
+                    ESP_LOGW(TAG, "bad image y '%s' (-240..239)", rf[2]);
+                    return;
+                }
+                cmd.y = (int)v;
+            }
+            bool ok_w = rf[3][0] == '\0', ok_h = rf[4][0] == '\0';
+            if (!ok_w && parse_long(rf[3], &v) && v >= 0 && v <= 240) {
+                cmd.w = (int)v;
+                ok_w = true;
+            }
+            if (!ok_h && parse_long(rf[4], &v) && v >= 0 && v <= 240) {
+                cmd.h = (int)v;
+                ok_h = true;
+            }
+            if (!ok_w || !ok_h) {
+                ESP_LOGW(TAG, "bad image w/h '%s,%s' (0=default, max 240)", rf[3], rf[4]);
+                return;
+            }
+            for (const char *p = rf[5]; *p != '\0'; p++) {
+                if (tolower((unsigned char)*p) == 'x') cmd.mirror_x = true;
+                else if (tolower((unsigned char)*p) == 'y') cmd.mirror_y = true;
+                else if (!ascii_ieq(rf[5], "none")) {
+                    ESP_LOGW(TAG, "bad image mirror '%s' (x|y|xy)", rf[5]);
+                    return;
+                }
+            }
+            if (!parse_switch(rf[6], &cmd.overlay)) {
+                ESP_LOGW(TAG, "bad image overlay '%s' (0|1)", rf[6]);
+                return;
+            }
+            cmd.overlay_set = true;
+        } else if (type == SYS_CMD_PRELOAD && rnf != 1) {
+            ESP_LOGW(TAG, "pl:%s,%ld has unexpected extra fields", cls_s, num);
+            return;
+        }
     }
 
     queue_cmd(&cmd);
     if (cmd.res_cls == RES_CLASS_ALL) {
         ESP_LOGI(TAG, "cmd: ul all");
     } else {
-        ESP_LOGI(TAG, "cmd: %s %s,%d", type == SYS_CMD_PRELOAD ? "pl" : "ul",
-                 cls_s, cmd.res_num);
+        ESP_LOGI(TAG, "cmd: %s %s,%d%s", type == SYS_CMD_PRELOAD ? "pl" : "ul",
+                 cls_s, cmd.res_num, cmd.show ? " (runtime show)" : "");
     }
 }
 
@@ -7372,40 +7705,88 @@ static void handle_line(char *line)
         return;
     }
 
-    /* su:<idx>[,<lv>]：显示描述型 UI；lv 0=动图下面（默认），1=上面 */
+    /* su:<idx>[,<lv>[,<ov>[,<x>,<y>]]]：显示 UI；ov 显式叠加/替换并支持定位。 */
     if (ascii_ieq_n(s, "su:", 3)) {
-        char tmp[64];
+        char tmp[96];
         snprintf(tmp, sizeof(tmp), "%s", s + 3);
-        char *comma = strchr(tmp, ',');
+        char *f[5];
+        int nf = split_csv(tmp, f, 5);
+        if (nf > 5) {
+            ESP_LOGW(TAG, "su: too many fields (idx,lv,ov,x,y)");
+            return;
+        }
+        long idx;
+        if (!parse_long(f[0], &idx) || idx < 0 || idx >= SYS_MAX_UIS) {
+            ESP_LOGW(TAG, "bad su index (0..%d)", SYS_MAX_UIS - 1);
+            print_help();
+            return;
+        }
         bool lv_set = false;
         int lv = 0;
-        if (comma != NULL) {
-            *comma = '\0';
-            char *lv_s = trim_ws(comma + 1);
+        bool overlay_set = false;
+        bool overlay = false;
+        int x = 0, y = 0;
+        if (nf >= 2) {
             long v;
-            if (!parse_long(lv_s, &v) || (v != 0 && v != 1)) {
-                ESP_LOGW(TAG, "bad su lv '%s' (0=below / 1=above animation)",
-                         lv_s);
+            if (!parse_long(f[1], &v) || (v != 0 && v != 1)) {
+                ESP_LOGW(TAG, "bad su lv '%s' (0=below / 1=above animation)", f[1]);
                 return;
             }
             lv = (int)v;
             lv_set = true;
         }
-        long idx;
-        if (!parse_long(trim_ws(tmp), &idx) ||
-            idx < 0 || idx >= SYS_MAX_UIS) {
-            ESP_LOGW(TAG, "bad su index (0..%d)", SYS_MAX_UIS - 1);
+        if (nf >= 3) {
+            if (!parse_switch(f[2], &overlay)) {
+                ESP_LOGW(TAG, "bad su overlay '%s' (0|1|ov)", f[2]);
+                return;
+            }
+            overlay_set = true;
+        }
+        if (nf >= 4 && f[3][0] != '\0') {
+            long v;
+            if (!parse_long(f[3], &v) || v < -240 || v >= 240) {
+                ESP_LOGW(TAG, "bad su x '%s' (-240..239)", f[3]);
+                return;
+            }
+            x = (int)v;
+        }
+        if (nf >= 5 && f[4][0] != '\0') {
+            long v;
+            if (!parse_long(f[4], &v) || v < -240 || v >= 240) {
+                ESP_LOGW(TAG, "bad su y '%s' (-240..239)", f[4]);
+                return;
+            }
+            y = (int)v;
+        }
+        sys_cmd_t cmd = { .type = SYS_CMD_SHOW_UI, .index = (int)idx,
+                          .lv_set = lv_set, .lv = lv, .overlay_set = overlay_set,
+                          .overlay = overlay, .x = x, .y = y };
+        queue_cmd(&cmd);
+        ESP_LOGI(TAG, "cmd: su:%ld,%d overlay=%s pos=(%d,%d)", idx, lv,
+                 overlay_set ? (overlay ? "1" : "0") : "legacy", x, y);
+        return;
+    }
+
+    /* clr:ui|anim|img|all：只隐藏当前显示层，不能用作资源卸载。 */
+    if (ascii_ieq_n(s, "clr:", 4)) {
+        char *arg = trim_ws(s + 4);
+        uint8_t mask = 0;
+        if (ascii_ieq(arg, "ui")) {
+            mask = CLEAR_MASK_UI;
+        } else if (ascii_ieq(arg, "anim")) {
+            mask = CLEAR_MASK_ANIM;
+        } else if (ascii_ieq(arg, "img")) {
+            mask = CLEAR_MASK_IMG;
+        } else if (ascii_ieq(arg, "all")) {
+            mask = CLEAR_MASK_ANIM | CLEAR_MASK_IMG | CLEAR_MASK_UI;
+        } else {
+            ESP_LOGW(TAG, "clr: want clr:ui|anim|img|all");
             print_help();
             return;
         }
-        sys_cmd_t cmd = { .type = SYS_CMD_SHOW_UI, .index = (int)idx,
-                          .lv_set = lv_set, .lv = lv };
+        sys_cmd_t cmd = { .type = SYS_CMD_CLEAR, .clear_mask = mask };
         queue_cmd(&cmd);
-        if (lv_set) {
-            ESP_LOGI(TAG, "cmd: su:%ld,%d", idx, lv);
-        } else {
-            ESP_LOGI(TAG, "cmd: su:%ld", idx);
-        }
+        ESP_LOGI(TAG, "cmd: clr:%s", arg);
         return;
     }
 
@@ -7560,6 +7941,11 @@ static bool event_interrupts_anim(int ev_id)
             event_cmd_is(ev->actions[i], "ul")) {
             return true;
         }
+        if (event_cmd_is(ev->actions[i], "clr")) {
+            const char *arg = ev->actions[i] + 4;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (ascii_ieq(arg, "anim") || ascii_ieq(arg, "all")) return true;
+        }
     }
     return false;
 }
@@ -7669,7 +8055,7 @@ static void ui_binding_fire(int ev_id)
             } else {
                 /* Web canvases are opaque and normally sit above the animation. */
                 if (b.action == UI_BIND_PLAY && s_cfg.anims[b.target].valid)
-                    ui_show_index(i, true, 0);
+        ui_show_index(i, true, 0, 0, 0, false, false);
                 char cmd[16] = "sa:stop";
                 if (b.action == UI_BIND_PLAY || b.action == UI_BIND_SHOW)
                     snprintf(cmd, sizeof(cmd), "%s:%u",
@@ -7865,6 +8251,7 @@ static bool line_ready_short(void)
            ascii_ieq_n(s_line.buf, "pl:", 3) ||
            ascii_ieq_n(s_line.buf, "ul:", 3) ||
            ascii_ieq_n(s_line.buf, "su:", 3) ||
+           ascii_ieq_n(s_line.buf, "clr:", 4) ||
            ascii_ieq_n(s_line.buf, "ef:", 3) ||
            ascii_ieq_n(s_line.buf, "ev:", 3) ||
            ascii_ieq_n(s_line.buf, "ml:", 3) ||
