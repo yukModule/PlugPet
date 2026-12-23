@@ -16,6 +16,8 @@ export const kinds = [
   "line",
 ] as const;
 export type Kind = (typeof kinds)[number];
+export const mirrors = ["", "x", "y", "xy"] as const;
+export type Mirror = (typeof mirrors)[number];
 export function validBinding(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -35,6 +37,8 @@ export type Layer = {
   color: string;
   text: string;
   signal?: SignalId;
+  rotate: number;
+  mirror: Mirror;
   font: number;
   radius: number;
   value: number;
@@ -73,6 +77,8 @@ export function make(kind: Kind, props: Partial<Layer> = {}): Layer {
     radius: kind === "line" ? 2 : kind === "arc" ? 8 : 10,
     ...(kind === "arc" ? { w: 96, h: 96 } : {}),
     value: 65,
+    rotate: 0,
+    mirror: "",
     hidden: false,
     locked: false,
     ...props,
@@ -139,6 +145,8 @@ export function validate(p: Project) {
   )
     throw Error("工程格式或图层数量不正确");
   for (const a of p.layers) {
+    if (a.rotate === undefined) a.rotate = 0;
+    if (a.mirror === undefined) a.mirror = "";
     if (
       a.kind === "label" &&
       !a.signal &&
@@ -180,7 +188,12 @@ export function validate(p: Project) {
       typeof a.text !== "string" ||
       /[\r\n\0]/.test(a.text) ||
       new TextEncoder().encode(a.text).length > 80 ||
-      ![a.x, a.y, a.w, a.h, a.radius, a.value].every(Number.isInteger) ||
+      ![a.x, a.y, a.w, a.h, a.radius, a.value, a.rotate].every(
+        Number.isInteger,
+      ) ||
+      a.rotate < 0 ||
+      a.rotate > 359 ||
+      !mirrors.includes(a.mirror as Mirror) ||
       a.x < 0 ||
       a.y < 0 ||
       a.w < 1 ||
@@ -251,6 +264,8 @@ export function compile(p: Project) {
       });
     if (a.signal) fields.signal = a.signal;
     if (a.bind) fields.bind = a.bind;
+    if (a.rotate) fields.rotate = a.rotate;
+    if (a.mirror) fields.mirror = a.mirror;
     blocks.push(
       "[" +
         a.kind +
@@ -305,6 +320,15 @@ export function importUI(text: string, name: string): Project {
       layer.signal = value as SignalId;
       continue;
     }
+    if (key === "mirror") {
+      if (
+        !layer ||
+        !["x", "y", "xy"].includes(value)
+      )
+        throw invalid();
+      layer.mirror = value as Mirror;
+      continue;
+    }
     if (key === "rtc") {
       if (!layer || layer.kind !== "label" || layer.signal || value !== "1")
         throw invalid();
@@ -346,7 +370,7 @@ export function importUI(text: string, name: string): Project {
     } else if (key === "hidden" && /^[01]$/.test(value))
       layer.hidden = value === "1";
     else if (
-      ["x", "y", "w", "h", "font", "radius", "value"].includes(key) &&
+      ["x", "y", "w", "h", "font", "radius", "value", "rotate"].includes(key) &&
       /^\d+$/.test(value)
     ) {
       if (

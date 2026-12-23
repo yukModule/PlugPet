@@ -1236,6 +1236,84 @@ button:active:not(:disabled) {filter:brightness(.93)}
  button {transition:background-color .13s,color .13s,border-color .13s}
 }
 
+/* 变换：角度、快捷旋转与两个轴向的镜像 */
+.transformPanel h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.transformPanel h3 svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+.rotationRow {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.rotationRow > label {
+  flex: 1;
+  align-items: stretch;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+}
+.rotationRow button {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  background: var(--pane, #fff);
+  color: var(--accent);
+}
+.rotationRow button svg {
+  width: 17px;
+  height: 17px;
+}
+.angleInput {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--quiet, #667c86);
+  font-size: 12px;
+}
+.angleInput input {
+  min-width: 0;
+  flex: 1;
+}
+.mirrorActions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+.mirrorActions button {
+  padding: 8px 4px;
+  border: 1px solid var(--line);
+  background: var(--pane, #fff);
+  font-size: 12px;
+  gap: 5px;
+}
+.mirrorActions button svg {
+  width: 14px;
+  height: 14px;
+}
+.mirrorActions button.active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--wash, #eef8fb);
+  font-weight: 600;
+}
+.transformPanel p {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--quiet, #667c86);
+}
+
 /* 实时信号：属性面板中的选择、搜索和内联帮助 */
 .signalPanel h3 {
   display: flex;

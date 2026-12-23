@@ -81,6 +81,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -330,10 +331,23 @@ static ui_binding_t ui_binding_parse(const char *val)
     return bind;
 }
 
+/* 仅真正需要变换的控件才分配，避免每个 ui_part_t 常驻数十字节内部 RAM。 */
+typedef struct {
+    lv_obj_t *source;           /* 隐藏的原控件（快照来源） */
+    uint16_t rotate;            /* 顺时针角度 0..359 */
+    uint8_t mirror;             /* bit0 左右翻转，bit1 上下翻转 */
+    lv_coord_t pivot_x;         /* 相对父容器，名义图层框中心 */
+    lv_coord_t pivot_y;
+    uint8_t *pixels;            /* 变换输出 TRUE_COLOR_ALPHA，PSRAM */
+    uint32_t size;
+    lv_img_dsc_t dsc;
+} ui_view_t;
+
 typedef struct {
     ui_binding_t binding;
     ui_part_kind_t kind;
     lv_obj_t *obj;              /* 控件本身（image 的像素缓冲另存） */
+    ui_view_t *view;            /* 有变换时保存快照源、像素与描述符 */
     uint8_t signal;             /* 绑定设备信号；0 = 静态控件 */
     char fmt[SYS_UI_FMT_MAX];
     img_buf_t buf;              /* [image] PSRAM 像素 */
@@ -647,7 +661,8 @@ static uint32_t s_signal_idle[2];
 static int s_signal_value[UI_SIGNAL_WIFI + 1];
 static bool s_signal_cpu_primed;
 static int s_signal_flash_percent;
-static ui_signal_widget_t s_signal_widgets[SYS_SIGNAL_WIDGETS];
+/* 注册表只保存 GUI 指针和小模板；放大到 PSRAM，给内部 RAM 留出 HTTP 栈空间。 */
+static ui_signal_widget_t *s_signal_widgets;
 static int s_signal_widget_count;
 
 /* 前向声明 */
@@ -663,6 +678,11 @@ static void img_buf_release(img_buf_t *b);
 static void img_mirror_in_place(img_buf_t *b, bool mirror_x, bool mirror_y);
 static bool img_prepare(img_buf_t *b, int w, int h, bool mirror_x, bool mirror_y);
 static bool espimg_load(const char *path, img_buf_t *buf);
+static bool ui_part_refresh_view(ui_part_t *part);
+static void ui_part_apply_transform(ui_part_t *part, int rotate, int mirror,
+                                    int pivot_x, int pivot_y);
+static void ui_part_view_release(ui_part_t *part);
+static void ui_transforms_refresh(void);
 static void ui_refresh(void);
 static void ui_debug_stats(void);
 static bool image_build_one(int i);
@@ -1579,6 +1599,8 @@ typedef struct {
     char text[96];
     bool has_text;
     uint8_t signal;
+    int rotate;
+    uint8_t mirror;
     int zoom;
     int min, max, value;
     char src[SYS_DIR_MAX];
@@ -1751,6 +1773,13 @@ static void ui_section_set(ui_section_t *s, const char *key, const char *val)
         s->signal = (uint8_t)ui_signal_kind(val);
     } else if (ascii_ieq(key, "rtc")) {
         if (parse_int_or(val, 0) != 0) s->signal = UI_SIGNAL_CLOCK;
+    } else if (ascii_ieq(key, "rotate")) {
+        if (parse_long(val, &v) && v >= 0 && v <= 359) s->rotate = (int)v;
+    } else if (ascii_ieq(key, "mirror")) {
+        if (ascii_ieq(val, "x")) s->mirror = 1;
+        else if (ascii_ieq(val, "y")) s->mirror = 2;
+        else if (ascii_ieq(val, "xy") || ascii_ieq(val, "yx")) s->mirror = 3;
+        else if (*val == '\0' || ascii_ieq(val, "none")) s->mirror = 0;
     } else if (ascii_ieq(key, "src")) {
         snprintf(s->src, sizeof(s->src), "%s", val);
     } else if (ascii_ieq(key, "zoom")) {
@@ -1858,6 +1887,217 @@ static lv_obj_t *ui_make_label(lv_obj_t *parent, const ui_section_t *s,
     part->signal = s->signal;
     snprintf(part->fmt, sizeof(part->fmt), "%s", s->has_text ? s->text : "");
     return o;
+}
+
+static void ui_part_view_release(ui_part_t *part)
+{
+    if (part->view != NULL) {
+        if (part->view->pixels != NULL) {
+            heap_caps_free(part->view->pixels);
+        }
+        heap_caps_free(part->view);
+        part->view = NULL;
+    }
+}
+
+/*
+ * 把原控件快照成 RGB565+alpha，再用最近邻逆映射做镜像和顺时针旋转。
+ * 先镜像后旋转，绕名义图层框中心；输出图只覆盖变换后的有界矩形。
+ * 全屏矩形旋转时峰值约需 0.5 MiB PSRAM；分配失败由调用方保留原控件。
+ */
+static bool ui_part_render_pixels(ui_part_t *part, lv_obj_t *src,
+                                  int *origin_x, int *origin_y)
+{
+    ui_view_t *view = part != NULL ? part->view : NULL;
+    if (view == NULL || src == NULL) {
+        return false;
+    }
+    uint32_t snap_size = lv_snapshot_buf_size_needed(
+        src, LV_IMG_CF_TRUE_COLOR_ALPHA);
+    if (snap_size == 0 || snap_size > 1024u * 1024u) {
+        ESP_LOGW(TAG, "transform: invalid snapshot size %lu",
+                 (unsigned long)snap_size);
+        return false;
+    }
+    uint8_t *snap = heap_caps_malloc(snap_size, IMAGE_MEMORY_CAPS);
+    if (snap == NULL) {
+        ESP_LOGW(TAG, "transform: snapshot alloc %lu failed",
+                 (unsigned long)snap_size);
+        return false;
+    }
+    lv_img_dsc_t src_dsc;
+    if (lv_snapshot_take_to_buf(src, LV_IMG_CF_TRUE_COLOR_ALPHA, &src_dsc,
+                                snap, snap_size) != LV_RES_OK) {
+        heap_caps_free(snap);
+        ESP_LOGW(TAG, "transform: snapshot failed");
+        return false;
+    }
+
+    int sw = src_dsc.header.w;
+    int sh = src_dsc.header.h;
+    lv_area_t obj_area, parent_area;
+    lv_obj_get_coords(src, &obj_area);
+    lv_obj_get_coords(lv_obj_get_parent(src), &parent_area);
+    lv_coord_t ext = _lv_obj_get_ext_draw_size(src);
+    float pivot_sx = (float)view->pivot_x -
+                     (float)(obj_area.x1 - ext - parent_area.x1);
+    float pivot_sy = (float)view->pivot_y -
+                     (float)(obj_area.y1 - ext - parent_area.y1);
+
+    float sign_x = (view->mirror & 1) ? -1.0f : 1.0f;
+    float sign_y = (view->mirror & 2) ? -1.0f : 1.0f;
+    float radians = (float)(view->rotate % 360) * 3.1415926535897932f / 180.0f;
+    float cs = (view->rotate % 360) == 0 ? 1.0f : cosf(radians);
+    float sn = (view->rotate % 360) == 0 ? 0.0f : sinf(radians);
+    float us[4] = { -pivot_sx, (float)sw - pivot_sx,
+                    -pivot_sx, (float)sw - pivot_sx };
+    float vs[4] = { -pivot_sy, -pivot_sy,
+                    (float)sh - pivot_sy, (float)sh - pivot_sy };
+    float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+    for (int k = 0; k < 4; k++) {
+        float mx = us[k] * sign_x;
+        float my = vs[k] * sign_y;
+        float tx = mx * cs - my * sn;
+        float ty = mx * sn + my * cs;
+        if (tx < min_x) min_x = tx;
+        if (tx > max_x) max_x = tx;
+        if (ty < min_y) min_y = ty;
+        if (ty > max_y) max_y = ty;
+    }
+    int x0 = (int)floorf(min_x + 0.0001f);
+    int x1 = (int)ceilf(max_x - 0.0001f);
+    int y0 = (int)floorf(min_y + 0.0001f);
+    int y1 = (int)ceilf(max_y - 0.0001f);
+    int ow = x1 - x0;
+    int oh = y1 - y0;
+    if (ow <= 0 || oh <= 0 || ow > 1024 || oh > 1024) {
+        heap_caps_free(snap);
+        ESP_LOGW(TAG, "transform: invalid view %dx%d", ow, oh);
+        return false;
+    }
+    uint32_t need = (uint32_t)ow * (uint32_t)oh * 3u;
+    if (need > view->size) {
+        uint8_t *grown = heap_caps_malloc(need, IMAGE_MEMORY_CAPS);
+        if (grown == NULL) {
+            heap_caps_free(snap);
+            ESP_LOGW(TAG, "transform: view alloc %lu failed",
+                     (unsigned long)need);
+            return false;
+        }
+        if (view->pixels != NULL) {
+            heap_caps_free(view->pixels);
+        }
+        view->pixels = grown;
+        view->size = need;
+    }
+    uint8_t *dst = view->pixels;
+    memset(dst, 0, need);
+    const uint8_t *src_px = (const uint8_t *)src_dsc.data;
+    for (int oy = 0; oy < oh; oy++) {
+        for (int ox = 0; ox < ow; ox++) {
+            /* 目标像素中心反向旋转，再反向镜像，找到源图最近邻。 */
+            float dx = (float)(x0 + ox) + 0.5f;
+            float dy = (float)(y0 + oy) + 0.5f;
+            float rx = dx * cs + dy * sn;
+            float ry = -dx * sn + dy * cs;
+            float fx = rx * sign_x + pivot_sx;
+            float fy = ry * sign_y + pivot_sy;
+            int sx = (int)floorf(fx);
+            int sy = (int)floorf(fy);
+            if (sx < 0 || sx >= sw || sy < 0 || sy >= sh) {
+                continue;
+            }
+            memcpy(dst + ((size_t)oy * (size_t)ow + (size_t)ox) * 3u,
+                   src_px + ((size_t)sy * (size_t)sw + (size_t)sx) * 3u, 3u);
+        }
+    }
+    heap_caps_free(snap);
+
+    memset(&view->dsc, 0, sizeof(view->dsc));
+    view->dsc.header.always_zero = 0;
+    view->dsc.header.reserved = 0;
+    view->dsc.header.w = (uint32_t)ow;
+    view->dsc.header.h = (uint32_t)oh;
+    view->dsc.header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA;
+    view->dsc.data_size = need;
+    view->dsc.data = dst;
+    *origin_x = x0;
+    *origin_y = y0;
+    return true;
+}
+
+static void ui_part_apply_transform(ui_part_t *part, int rotate, int mirror,
+                                    int pivot_x, int pivot_y)
+{
+    if (part == NULL || part->obj == NULL || part->view != NULL ||
+        ((rotate %= 360) == 0 && mirror == 0)) {
+        return;
+    }
+    part->view = heap_caps_calloc(1, sizeof(*part->view), MALLOC_CAP_INTERNAL |
+                                                         MALLOC_CAP_8BIT);
+    if (part->view == NULL) {
+        ESP_LOGW(TAG, "transform: state alloc failed");
+        return;
+    }
+    part->view->rotate = (uint16_t)rotate;
+    part->view->mirror = (uint8_t)mirror;
+    part->view->pivot_x = (lv_coord_t)pivot_x;
+    part->view->pivot_y = (lv_coord_t)pivot_y;
+    int origin_x = 0, origin_y = 0;
+    if (!ui_part_render_pixels(part, part->obj, &origin_x, &origin_y)) {
+        ui_part_view_release(part);
+        return;
+    }
+    lv_obj_t *src = part->obj;
+    lv_obj_t *view = lv_img_create(lv_obj_get_parent(src));
+    if (view == NULL) {
+        ui_part_view_release(part);
+        return;
+    }
+    bool was_hidden = lv_obj_has_flag(src, LV_OBJ_FLAG_HIDDEN);
+    lv_img_set_src(view, &part->view->dsc);
+    lv_obj_set_pos(view, part->view->pivot_x + origin_x,
+                   part->view->pivot_y + origin_y);
+    if (was_hidden) {
+        lv_obj_add_flag(view, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_add_flag(src, LV_OBJ_FLAG_HIDDEN);
+    part->view->source = src;
+    part->obj = view;
+}
+
+/* 动态信号改动原控件后重拍；保留 view 的绑定状态、移动位移与层级。 */
+static bool ui_part_refresh_view(ui_part_t *part)
+{
+    if (part == NULL || part->view == NULL || part->view->source == NULL ||
+        part->obj == NULL) {
+        return false;
+    }
+    int origin_x = 0, origin_y = 0;
+    if (!ui_part_render_pixels(part, part->view->source, &origin_x, &origin_y)) {
+        return false;
+    }
+    lv_img_set_src(part->obj, &part->view->dsc);
+    lv_obj_set_pos(part->obj, part->view->pivot_x + origin_x,
+                   part->view->pivot_y + origin_y);
+    return true;
+}
+
+static void ui_transforms_refresh(void)
+{
+    for (int i = 0; i < SYS_MAX_UIS; i++) {
+        ui_cfg_t *u = &s_cfg.uis[i];
+        if (!u->valid || !u->from_file) {
+            continue;
+        }
+        for (int p = 0; p < u->part_count; p++) {
+            ui_part_t *part = &u->parts[p];
+            if (part->view != NULL && part->view->source != NULL &&
+                part->signal != UI_SIGNAL_NONE) {
+                (void)ui_part_refresh_view(part);
+            }
+        }
+    }
 }
 
 static void ui_section_finalize(ui_cfg_t *u, const ui_section_t *s, lv_obj_t *parent)
@@ -2028,7 +2268,15 @@ static void ui_section_finalize(ui_cfg_t *u, const ui_section_t *s, lv_obj_t *pa
     part->signal = s->signal;
     snprintf(part->fmt, sizeof(part->fmt), "%s", s->has_text ? s->text : "");
     part->binding = s->binding;
+    lv_obj_update_layout(o);
+    int nominal_w = (s->has_w && s->w > 0) ? s->w : (int)lv_obj_get_width(o);
+    int nominal_h = (s->has_h && s->h > 0) ? s->h : (int)lv_obj_get_height(o);
+    int pivot_x = x + nominal_w / 2;
+    int pivot_y = y + nominal_h / 2;
     u->part_count++;
+    if (s->rotate != 0 || s->mirror != 0) {
+        ui_part_apply_transform(part, s->rotate, s->mirror, pivot_x, pivot_y);
+    }
 }
 
 /* 读取并创建 [ui:idx] 的描述文件；容器默认隐藏，等待 su:idx */
@@ -2112,6 +2360,7 @@ static void ui_delete_parts(ui_cfg_t *u)
     }
     for (int i = 0; i < u->part_count; i++) {
         img_buf_release(&u->parts[i].buf);
+        ui_part_view_release(&u->parts[i]);
     }
     u->part_count = 0;
     u->from_file = false;
@@ -2363,7 +2612,11 @@ static void ml_destroy_slot(int i, const char *why)
     if (c->obj != NULL) {
         lv_obj_del(c->obj);
     }
+    if (c->part.view != NULL && c->part.view->source != NULL) {
+        lv_obj_del(c->part.view->source);
+    }
     img_buf_release(&c->part.buf);
+    ui_part_view_release(&c->part);
     memset(c, 0, sizeof(*c));
     ESP_LOGD(TAG, "ml: destroyed #%d (%s)", num, why != NULL ? why : "cmd");
 }
@@ -2746,6 +2999,15 @@ static void ui_signal_format_text(const ui_signal_widget_t *w, char *out,
 static void ui_signal_registry_rebuild(void)
 {
     s_signal_widget_count = 0;
+    if (s_signal_widgets == NULL) {
+        s_signal_widgets = heap_caps_calloc(SYS_SIGNAL_WIDGETS,
+                                            sizeof(*s_signal_widgets),
+                                            IMAGE_MEMORY_CAPS);
+        if (s_signal_widgets == NULL) {
+            ESP_LOGE(TAG, "signal widgets alloc failed");
+            return;
+        }
+    }
     for (int i = 0; i < SYS_MAX_UIS; i++) {
         ui_cfg_t *u = &s_cfg.uis[i];
         if (!u->valid || !u->from_file) {
@@ -2756,13 +3018,14 @@ static void ui_signal_registry_rebuild(void)
             if (part->signal == UI_SIGNAL_NONE || part->obj == NULL) {
                 continue;
             }
+            lv_obj_t *control = part->view != NULL ? part->view->source : part->obj;
             lv_obj_t *target = NULL;
             if (part->kind == UI_PART_LABEL) {
-                target = part->obj;
+                target = control;
             } else if (part->kind == UI_PART_BUTTON) {
-                target = lv_obj_get_child(part->obj, 0);
+                target = lv_obj_get_child(control, 0);
             } else if (part->kind == UI_PART_BAR || part->kind == UI_PART_ARC) {
-                target = part->obj;
+                target = control;
             } else {
                 continue;
             }
@@ -2813,6 +3076,7 @@ static void ui_signal_refresh(bool force)
             lv_arc_set_value(w->obj, s_signal_value[w->signal]);
         }
     }
+    ui_transforms_refresh();
 }
 
 /* 渲染任务每轮调用：时钟跨秒刷新，设备指标每秒采样。 */

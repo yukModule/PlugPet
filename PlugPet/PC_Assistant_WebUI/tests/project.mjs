@@ -116,3 +116,71 @@ test("按键绑定跨工程和 TXT 往返，拒绝非法事件及命令", () => 
   p.layers[0].hidden = true;
   assert(!compile(p).includes("bind=5,sa:0"));
 });
+
+test("控件旋转与双向镜像：往返、默认值与旧草稿兼容", () => {
+  const p = example();
+  p.layers = [
+    make("rect"),
+    make("label", { rotate: 90 }),
+    make("bar", { mirror: "x" }),
+    make("arc", { rotate: 225, mirror: "y" }),
+    make("button", { rotate: 359, mirror: "xy" }),
+    make("line", { mirror: "xy" }),
+  ];
+  const raw = compile(p);
+  assert.match(raw, /\[label\][\s\S]*?rotate=90\n/);
+  assert.match(raw, /\[bar\][\s\S]*?mirror=x\n/);
+  assert.match(raw, /\[arc\][\s\S]*?rotate=225\nmirror=y\n/);
+  assert.match(raw, /\[button\][\s\S]*?rotate=359\nmirror=xy\n/);
+  assert.doesNotMatch(raw, /rotate=0|mirror=(?:\n|$)/);
+  const restored = importUI(raw, "变换");
+  assert.equal(compile(restored), raw);
+  assert.deepEqual(
+    restored.layers.map((layer) => [layer.rotate, layer.mirror]),
+    [
+      [0, ""],
+      [90, ""],
+      [0, "x"],
+      [225, "y"],
+      [359, "xy"],
+      [0, "xy"],
+    ],
+  );
+  const legacy = make("rect");
+  delete legacy.rotate;
+  delete legacy.mirror;
+  assert(!compile({ ...example(), layers: [legacy] }).includes("rotate="));
+  assert.equal(legacy.rotate, 0);
+  assert.equal(legacy.mirror, "");
+});
+
+test("拒绝非法旋转角度或镜像，且不猜测未知属性", () => {
+  for (const data of [
+    { rotate: -1 },
+    { rotate: 360 },
+    { rotate: 45.5 },
+    { rotate: "90" },
+    { mirror: "z" },
+    { mirror: "X" },
+    { mirror: "yx" },
+  ]) {
+    const p = example();
+    p.layers.push(make("rect", data));
+    assert.throws(() => compile(p));
+  }
+  for (const extra of [
+    "rotate=abc",
+    "rotate=-1",
+    "rotate=360",
+    "rotate=12.5",
+    "mirror=z",
+    "mirror=yx",
+    "mirror=",
+  ]) {
+    assert.throws(
+      () => importUI("[ui]\n[rect]\n" + extra, "bad"),
+      undefined,
+      extra,
+    );
+  }
+});

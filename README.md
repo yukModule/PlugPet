@@ -365,6 +365,8 @@ touchLD=[sa:1,6,70,x,2,,,b],[ul:all]
 RAM、PSRAM、Flash 或 Wi-Fi 百分比；信号字段为 `signal=clock|cpu|ram|psram|flash|wifi`。上电和 `sr` 不会创建这些界面，只有 `su:X` 时才按需加载，
 `ul:ui,X` 可完全卸载。
 
+控件还可设 `rotate=0..359`（顺时针）和 `mirror=x|y|xy`，绕控件图层框中心先镜像再旋转；实时信号、角点缩放、设备端快照渲染与旧工程默认值保持兼容。控件变换字段需要 ppnet-261207 或更新固件，整屏显示方向仍由系统设置控制。
+
 ### 资源流水线
 
 ```bat

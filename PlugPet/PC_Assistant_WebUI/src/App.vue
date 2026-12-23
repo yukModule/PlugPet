@@ -64,6 +64,10 @@ import {
   Check,
   Scan,
   Monitor,
+  RotateCw,
+  RotateCcw,
+  FlipHorizontal2,
+  FlipVertical2,
 } from "lucide-vue-next";
 import { readDraft, writeDraft } from "./drafts";
 import { Search, GripVertical, AlertCircle } from "lucide-vue-next";
@@ -496,7 +500,26 @@ function drag(e: PointerEvent, i: number, corner?: Corner) {
       started = true;
     }
     if (corner) {
-      Object.assign(target, resize(initial, corner, dx, dy, ev.shiftKey));
+      const radians = ((initial.rotate || 0) * Math.PI) / 180,
+        cos = Math.cos(radians),
+        sin = Math.sin(radians),
+        mx = (initial.mirror || "").includes("x") ? -1 : 1,
+        my = (initial.mirror || "").includes("y") ? -1 : 1,
+        // 把画布上的位移换到控件自身的轴向，旋转和镜像后仍能抓住角点缩放。
+        localX = mx * (cos * dx + sin * dy),
+        localY = my * (-sin * dx + cos * dy),
+        next = resize(initial, corner, localX, localY, ev.shiftKey),
+        halfW = ((next.w - initial.w) * (corner.endsWith("e") ? 1 : -1)) / 2,
+        halfH = ((next.h - initial.h) * (corner.startsWith("s") ? 1 : -1)) / 2,
+        shiftX = cos * mx * halfW - sin * my * halfH,
+        shiftY = sin * mx * halfW + cos * my * halfH,
+        centerX = initial.x + initial.w / 2 + shiftX,
+        centerY = initial.y + initial.h / 2 + shiftY;
+      target.x = clamp(centerX - next.w / 2, 240 - next.w);
+      target.y = clamp(centerY - next.h / 2, 240 - next.h);
+      target.w = next.w;
+      target.h = next.h;
+      target.text = next.text;
       gesture.value = target.w + " × " + target.h + " px";
     } else {
       const enabled = snap.value && !ev.altKey;
@@ -537,6 +560,50 @@ function adjust(k: (typeof dims)[number] | "radius" | "value", ev: Event) {
     l.radius = clamp(+field.value, Math.min(l.w, l.h, 120), 1);
   } else l[k] = clamp(+field.value, max[k]);
   field.value = String(l[k]);
+}
+function transformStyle(l: Pick<Layer, "rotate" | "mirror">) {
+  if (!l.rotate && !l.mirror) return undefined;
+  return (
+    "rotate(" +
+    (l.rotate || 0) +
+    "deg) scale(" +
+    (l.mirror.includes("x") ? -1 : 1) +
+    "," +
+    (l.mirror.includes("y") ? -1 : 1) +
+    ")"
+  );
+}
+function setRotate(ev: Event) {
+  const field = ev.target as HTMLInputElement,
+    l = a.value;
+  if (!l || l.locked) return;
+  const raw = field.value.trim();
+  if (raw === "" || !Number.isFinite(Number(raw))) {
+    field.value = String(l.rotate);
+    return;
+  }
+  const rotate = ((Math.round(Number(raw)) % 360) + 360) % 360;
+  if (rotate !== l.rotate) {
+    remember();
+    l.rotate = rotate;
+  }
+  field.value = String(rotate);
+}
+function turn(deg: number) {
+  const l = a.value;
+  if (!l || l.locked) return;
+  remember();
+  l.rotate = (l.rotate + deg + 360) % 360;
+}
+function toggleMirror(axis: "x" | "y") {
+  const l = a.value;
+  if (!l || l.locked) return;
+  remember();
+  const other = axis === "x" ? "y" : "x";
+  l.mirror = (
+    (l.mirror.includes(axis) ? "" : axis) +
+    (l.mirror.includes(other) ? other : "")
+  ) as Layer["mirror"];
 }
 const clipboard = ref<Layer>();
 const menu = ref<{
@@ -2093,6 +2160,7 @@ async function connect(com = "", ip = "") {
                   )
                     ? 0
                     : l.radius + 'px',
+                  transform: transformStyle(l),
                 }"
                 @pointerdown.stop="drag($event, i)"
               >
@@ -2179,6 +2247,7 @@ async function connect(com = "", ip = "") {
                   top: a.y * zoom + 'px',
                   width: a.w * zoom + 'px',
                   height: a.h * zoom + 'px',
+                  transform: transformStyle(a),
                 }"
               >
                 <template v-if="!a.locked">
@@ -2344,6 +2413,62 @@ async function connect(com = "", ip = "") {
                     @change="adjust(k, $event)"
                 /></label>
               </div>
+            </section>
+            <section class="transformPanel">
+              <h3><RotateCw />变换</h3>
+              <div class="rotationRow">
+                <label
+                  >旋转角度
+                  <span class="angleInput"
+                    ><input
+                      type="number"
+                      min="0"
+                      max="359"
+                      step="1"
+                      aria-label="旋转角度（度）"
+                      :value="a.rotate"
+                      @change="setRotate"
+                    /><span>°</span></span
+                  >
+                </label>
+                <button
+                  type="button"
+                  title="逆时针旋转 90°"
+                  aria-label="逆时针旋转 90 度"
+                  @click="turn(-90)"
+                >
+                  <RotateCcw />
+                </button>
+                <button
+                  type="button"
+                  title="顺时针旋转 90°"
+                  aria-label="顺时针旋转 90 度"
+                  @click="turn(90)"
+                >
+                  <RotateCw />
+                </button>
+              </div>
+              <div class="mirrorActions" role="group" aria-label="镜像翻转">
+                <button
+                  type="button"
+                  :class="{ active: a.mirror.includes('x') }"
+                  :aria-pressed="a.mirror.includes('x')"
+                  @click="toggleMirror('x')"
+                >
+                  <FlipHorizontal2 />左右翻转
+                </button>
+                <button
+                  type="button"
+                  :class="{ active: a.mirror.includes('y') }"
+                  :aria-pressed="a.mirror.includes('y')"
+                  @click="toggleMirror('y')"
+                >
+                  <FlipVertical2 />上下翻转
+                </button>
+              </div>
+              <p>
+                顺时针为正，绕控件中心旋转。可分别或同时翻转左右、上下，适合图标、按钮和进度条。
+              </p>
             </section>
             <section v-if="canSignal(a.kind)" class="signalPanel">
               <h3>
