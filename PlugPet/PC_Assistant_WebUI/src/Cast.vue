@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onBeforeUnmount, watch } from "vue";
+import { ref, onBeforeUnmount, onMounted, watch, computed } from "vue";
 import {
   Image as ImageIcon,
   Camera,
@@ -8,14 +8,60 @@ import {
   Cast,
   Square,
   Settings2,
+  Wifi,
+  RefreshCw,
 } from "lucide-vue-next";
 import { bridge, localHost } from "./bridge";
 import {borderColor,keyFrame} from "./chroma";
 import { viewport, castSession } from "./cast";
 import { createCastScaler } from "./castScale";
+import { validCastIp, pickCastTarget } from "./castTarget";
 const scaler = createCastScaler();
 const props = defineProps<{ ip: string }>();
 defineEmits(["network"]);
+const CAST_IP_KEY = "plugpet.cast.ip";
+const target = ref(
+  pickCastTarget(
+    props.ip,
+    localStorage.getItem(CAST_IP_KEY),
+    localStorage.getItem("plugpet.ota.ip"),
+  ),
+);
+const targetValid = computed(() => validCastIp(target.value));
+const targets = ref<{ ip: string; id: string }[]>([]), finding = ref(false);
+const scanNote = ref("");
+watch(
+  () => props.ip,
+  (ip) => {
+    if (validCastIp(ip) && !active.value && !job.value?.running) target.value = ip;
+  },
+);
+watch(target, (ip) => {
+  if (!validCastIp(ip)) return;
+  try {
+    localStorage.setItem(CAST_IP_KEY, ip);
+  } catch {}
+});
+async function findDevices() {
+  if (!localHost || finding.value) return;
+  finding.value = true;
+  scanNote.value = "";
+  try {
+    targets.value = await bridge<{ ip: string; id: string }[]>("discover");
+    if (!targets.value.length) scanNote.value = "未发现设备，请确认同一局域网或手动填写 IP";
+  } catch (e) {
+    scanNote.value = String(e);
+  } finally {
+    finding.value = false;
+  }
+}
+function chooseTarget(ip: string) {
+  if (!validCastIp(ip)) return;
+  target.value = ip;
+  targets.value = [];
+  scanNote.value = "";
+  problem.value = "";
+}
 const canvas = ref<HTMLCanvasElement>(),
   video = ref<HTMLVideoElement>();
 const still = ref<ImageBitmap>(), switching = ref(false);
@@ -119,6 +165,9 @@ function clear() {
   zoom.value = 1; x.value = y.value = 0.5; fill.value = false;
 }
 watch(() => props.ip, clear);
+onMounted(() => {
+  if (localHost && !targetValid.value) void findDevices();
+});
 onBeforeUnmount(clear);
 function stop() {
   stopping = true;
@@ -316,14 +365,14 @@ function jpeg() {
   );
 }
 async function start() {
-  if (active.value || !props.ip || !ready.value) return;
+  if (active.value || !targetValid.value || !ready.value) return;
   const ctrl = (controller = new AbortController());
   active.value = true;
   stopping = false;
   message.value = "正在连接…";
   try {
     if (paused.value && !still.value) await toggle();
-    const session = await castSession(props.ip, ctrl.signal);
+    const session = await castSession(target.value, ctrl.signal);
     let first = true,
       frames = 0,
       since = performance.now();
@@ -401,6 +450,10 @@ function clock(ms: number) {
 }
 async function background(action = "status", value?: number | boolean, source = "video") {
   if (!localHost || (action === "status" && (pending.value || polling))) return;
+  if (action === "start" && !targetValid.value) {
+    problem.value = "请先填写或查找投屏设备的 Wi-Fi IP";
+    return;
+  }
   const id = ++serial;
   if (action === "status") polling = true;
   else {
@@ -412,7 +465,7 @@ async function background(action = "status", value?: number | boolean, source = 
       action === "start"
         ? {
             source,
-            ip: props.ip,
+            ip: target.value,
             key: localStorage.getItem("plugpet.ota.key"),
             quality: Math.round(quality.value * 100),
             fps: fps.value,
@@ -458,11 +511,28 @@ onBeforeUnmount(() => {
           <h2>无线投屏</h2>
           <p>240 × 240 · 自动抗锯齿缩放 · 临时播放，不写入 TF 卡或 Flash</p>
         </div>
-        <button :class="ip ? 'outline' : 'primary'" @click="$emit('network')">
-          {{ ip ? "Wi-Fi · " + ip : "连接无线设备" }}
+        <button :class="targetValid ? 'outline' : 'primary'" @click="$emit('network')">
+          {{ targetValid ? "Wi-Fi · " + target : "连接无线设备" }}
         </button>
       </header>
       <p v-if="problem" role="status">{{ problem }}</p>
+      <section class="castTarget">
+        <div class="castRow">
+          <label><Wifi :size="16" />投屏设备
+            <input v-model.trim="target" aria-label="投屏设备 IPv4" placeholder="192.168.1.100"
+              :disabled="active || job?.running || pending" inputmode="decimal" />
+          </label>
+          <button v-if="localHost" :disabled="finding || active || job?.running" @click="findDevices">
+            <RefreshCw :size="16" />{{ finding ? "正在查找…" : "查找设备" }}
+          </button>
+        </div>
+        <div v-if="targets.length" class="castTargets">
+          <button v-for="item in targets" :key="item.ip" @click="chooseTarget(item.ip)">
+            {{ item.id }} · {{ item.ip }}
+          </button>
+        </div>
+        <p>{{ scanNote || "投屏使用 Wi-Fi，串口控制连接可以保持；填写或查找目标后直接开始投屏。" }}</p>
+      </section>
       <div class="sources">
         <label class="choose" :class="{selected:sourceKind==='picture'}"><ImageIcon />图片 / GIF
           <input type="file" aria-label="选择图片或 GIF" :disabled="switching || pending"
@@ -571,7 +641,7 @@ onBeforeUnmount(() => {
           <div class="castRow">
             <button
               class="primary"
-              :disabled="!ip || !ready || active"
+              :disabled="!targetValid || !ready || active"
               @click="start"
             >
               <Cast />{{ active ? "投屏中" : "开始投屏" }}
@@ -585,8 +655,8 @@ onBeforeUnmount(() => {
           <p role="status">
             {{
               message ||
-              (!ip
-                ? "当前仅本地预览。连接 Wi-Fi 设备后即可投屏。"
+              (!targetValid
+                ? "当前仅本地预览。请填写或查找投屏设备的 Wi-Fi IP；串口可保持连接。"
                 : "音频在电脑播放，离开本页将停止投屏。")
             }}
           </p>
@@ -655,8 +725,8 @@ onBeforeUnmount(() => {
           /></label>
           <div v-if="localHost" class="background">
             <h3><Film />后台串流</h3>
-            <p>{{ leaving ? "正在结束旧任务，请关闭旧选择框。" : !ip ? "先连接无线设备。离线预览请用顶部「选择视频」。" : active ? "请先停止浏览器投屏。" : "在 Windows 重新选择文件或确认采集。关闭浏览器后继续投屏，请保留服务窗口。" }}</p>
-            <fieldset class="bgSources" :disabled="!ip || active || pending || switching || leaving">
+            <p>{{ leaving ? "正在结束旧任务，请关闭旧选择框。" : !targetValid ? "先填写或查找投屏设备。离线预览请用顶部「选择视频」。" : active ? "请先停止浏览器投屏。" : "在 Windows 重新选择文件或确认采集。关闭浏览器后继续投屏，请保留服务窗口。" }}</p>
+            <fieldset class="bgSources" :disabled="!targetValid || active || pending || switching || leaving">
               <button @click="background('start', undefined, 'picture')"><ImageIcon />图片 / GIF</button>
               <button @click="background('start')"><Film />视频</button>
               <button @click="background('start', undefined, 'screen')"><Monitor />整个主屏幕</button>
@@ -678,6 +748,12 @@ onBeforeUnmount(() => {
 .chroma p {color:var(--quiet)}
 .cast header {height:auto;background:transparent;border:0;padding:0}
 .cast header p {margin:6px 0 0;color:var(--quiet)}
+.castTarget {margin:12px 0;padding:12px 16px;border-radius:12px}
+.castTarget .castRow {margin:0;align-items:stretch}
+.castTarget label {display:flex;align-items:center;gap:8px;flex:1;min-width:200px}
+.castTarget input {flex:1;min-width:120px}
+.castTarget p {margin:7px 0 0;color:var(--quiet);font-size:13px}
+.castTargets {display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
 .cast .sources :is(.selected,[aria-pressed=true]) {color:var(--accent);background:var(--wash);border-color:var(--accent)}
 .cast .slider {display:grid;grid-template-columns:145px minmax(0,1fr);margin:0;min-height:44px}
 .cast .slider input {margin:0}

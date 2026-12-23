@@ -164,7 +164,22 @@ class Host {
         using(var udp=new UdpClient(0)) {
             udp.EnableBroadcast=true;
             byte[] query=Encoding.ASCII.GetBytes("PlugPet discover v2");
-            udp.Send(query,query.Length,new IPEndPoint(IPAddress.Broadcast,38765));
+            var targets=new HashSet<IPAddress>{IPAddress.Broadcast};
+            foreach(var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
+                if(nic.OperationalStatus!=System.Net.NetworkInformation.OperationalStatus.Up)
+                    continue;
+                foreach(var uni in nic.GetIPProperties().UnicastAddresses) {
+                    if(uni.Address.AddressFamily!=AddressFamily.InterNetwork || uni.IPv4Mask==null)
+                        continue;
+                    byte[] ip=uni.Address.GetAddressBytes(), mask=uni.IPv4Mask.GetAddressBytes();
+                    for(int i=0;i<4;i++) ip[i]|=(byte)~mask[i];
+                    targets.Add(new IPAddress(ip));
+                }
+            }
+            foreach(var target in targets) {
+                try { udp.Send(query,query.Length,new IPEndPoint(target,38765)); }
+                catch(SocketException) {}
+            }
             var clock=Stopwatch.StartNew();
             while(clock.ElapsedMilliseconds<1600 && devices.Count<32) {
                 if(!udp.Client.Poll(50000,SelectMode.SelectRead)) continue;

@@ -37,6 +37,7 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 
 - 发布入口是 [Start_WebUI.bat](release/Start_WebUI.bat)，本机访问 http://127.0.0.1:8765/ 。脚本默认绑定所有网卡，页面无登录验证。仅本机使用可设 `WEBUI_HOST=127.0.0.1`。保留 `/bridge` 的回环地址、Host、Origin 和请求头校验。离线 HTML 可编辑，插件管理和共享串口依赖本机服务。
 - WebUI 与 Monitor 在同账户、同会话、同权限下共享串口。先断开旧版助手。共享连接限一个页面，回包广播且没有请求编号，避免并发发送同类请求。Web Serial 直连独占端口。关闭 WebUI 后 Monitor 可继续运行，关闭日志窗口只会隐藏窗口。
+- WebUI 主控制连接保持单通道（USB 或 Wi-Fi），用于配置和终端以避免回包冲突；「无线投屏」另有独立 Wi-Fi 目标，USB 连接可保持不断开，投屏仍直接走设备 Wi-Fi。不要为了投屏切换或释放主连接。
 - 运行时读 [release/PC_Monitor/config.json](release/PC_Monitor/config.json)。当前配置格式 v3，DLL 接口为 ABI v4，导出 `plugin_get_api()`。宿主程序名为 `PC_Monitor.exe`。新增插件时同步检查配置、manifest 端口和发布脚本。
 - M 插件 `activity`、`watching` 默认每 5 秒并行分析，最高概率达到 50 时按模式启用 R，按胜出 M 的冷却时间暂停分析。冷却期间 R 继续运行。冷却后无模式达标时检查 `persist` 和 `always`。有 `links` 时优先匹配监控插件与模式，检查 `behaviors` 中启用前的指令、延时和等待回包。
 - R 插件有 `letter_rain`、`coin_rain` 和通用响应 `response`。简单的打字动画切换可配置 `enter`、`after`、`delay_ms`、`exit`。各插件只清理自己创建的 `ml` 槽位。键盘回调保持短小，串口发送走队列，避免在钩子里阻塞。
