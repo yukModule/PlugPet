@@ -3,6 +3,18 @@ import assert from "node:assert/strict";
 import { randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
 globalThis.location = new URL("http://127.0.0.1");
 const { viewport, castSession } = await import("../src/cast.ts");
+const { validCastIp, pickCastTarget } = await import("../src/castTarget.ts");
+
+test("keep a separate cast target while USB is the control link", () => {
+  assert.equal(validCastIp("192.168.1.20"), true);
+  assert.equal(validCastIp("192.168.01.20"), false);
+  assert.equal(validCastIp("300.1.1.1"), false);
+  assert.equal(validCastIp("esp32.local"), false);
+  assert.equal(pickCastTarget("", "192.168.1.20", "10.0.0.9"), "192.168.1.20");
+  assert.equal(pickCastTarget("192.168.1.50", "192.168.1.20", "10.0.0.9"), "192.168.1.50");
+  assert.equal(pickCastTarget("", "", "10.0.0.9"), "10.0.0.9");
+  assert.equal(pickCastTarget("", "bad", "bad"), "");
+});
 
 test("fit, fill and pan a 16:9 source", () => {
   assert.deepEqual(viewport(1920, 1080, false, 1, 0, 0), {

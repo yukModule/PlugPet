@@ -37,6 +37,7 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 
 - 发布入口是 [Start_WebUI.bat](release/Start_WebUI.bat)，本机访问 http://127.0.0.1:8765/ 。脚本默认绑定所有网卡，页面无登录验证。仅本机使用可设 `WEBUI_HOST=127.0.0.1`。保留 `/bridge` 的回环地址、Host、Origin 和请求头校验。离线 HTML 可编辑，插件管理和共享串口依赖本机服务。
 - WebUI 与 Monitor 在同账户、同会话、同权限下共享串口。先断开旧版助手。共享连接限一个页面，回包广播且没有请求编号，避免并发发送同类请求。Web Serial 直连独占端口。关闭 WebUI 后 Monitor 可继续运行，关闭日志窗口只会隐藏窗口。
+- WebUI 主控制连接保持单通道（USB 或 Wi-Fi），用于配置和终端以避免回包冲突；「无线投屏」另有独立 Wi-Fi 目标，USB 连接可保持不断开，投屏仍直接走设备 Wi-Fi。不要为了投屏切换或释放主连接。
 - 运行时读 [release/PC_Monitor/config.json](release/PC_Monitor/config.json)。当前配置格式 v3，DLL 接口为 ABI v4，导出 `plugin_get_api()`。宿主程序名为 `PC_Monitor.exe`。新增插件时同步检查配置、manifest 端口和发布脚本。
 - M 插件 `activity`、`watching` 默认每 5 秒并行分析，最高概率达到 50 时按模式启用 R，按胜出 M 的冷却时间暂停分析。冷却期间 R 继续运行。冷却后无模式达标时检查 `persist` 和 `always`。有 `links` 时优先匹配监控插件与模式，检查 `behaviors` 中启用前的指令、延时和等待回包。
 - R 插件有 `letter_rain`、`coin_rain` 和通用响应 `response`。简单的打字动画切换可配置 `enter`、`after`、`delay_ms`、`exit`。各插件只清理自己创建的 `ml` 槽位。键盘回调保持短小，串口发送走队列，避免在钩子里阻塞。
@@ -56,7 +57,7 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 - 从 `app_main()` 跟踪初始化。串口和触摸任务向 `s_cmd_queue` 投递命令，`render_task()` 中的 `sys_cmd_apply()` 负责应用。运行时 LVGL 控件、播放状态和缓存由渲染任务管理。卸载界面后检查 RTC 注册表，避免保留已释放的控件指针。
 - 保持整帧 DMA 缓冲和异步刷屏完成同步。当前 16 位色开启 `LV_COLOR_16_SWAP`，ESPIMG 的 RGB565 已按面板字节序保存，不要再次交换。保持屏幕不透明，透明素材用独立 alpha 通道。
 - PSRAM 动画缓存预算 6 MiB，优先淘汰非常驻、非当前播放的缓存。释放前解除 LVGL 引用。保持 `anim_load_pump()` 分片预加载，播放时复用内存帧。`[always]` 资源受保护，`ul:all` 还会清除所有动态组件。
-- **已知帧数差异**：WebUI 的 `src/media.ts` 允许 999 帧，固件 `SYS_MAX_CACHED_FRAMES` 为 64，当前加载逻辑只取前 64 帧。排查长动画截断时同时检查导出限制、设备日志和内存预算。
+- **长动画播放**：WebUI 的 `src/media.ts` 和固件都允许最多 999 帧。不超过 64 帧且能放入动画缓存预算一半的动画会整段缓存；超过 64 帧或超出预算时只缓存首帧，其余帧用两块 PSRAM 缓冲流式读取，镜像在解码时应用。FAT32 TF 卡上的流式路径用一次目录索引和 FAT 连续簇映射，以 32 KB 内部 DMA 缓冲直读扇区，CRC32 用 `esp_rom_crc32_le`，首帧也走该路径；映射失败回退 VFS。排查卡顿时检查首帧后的缺帧/CRC 日志、TF 读取速度和帧间隔，并用实机 90 帧/240×240 场景验收。
 
 ## 联调与交付
 

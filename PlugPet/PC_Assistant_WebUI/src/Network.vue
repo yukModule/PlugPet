@@ -528,7 +528,7 @@ async function flashUsb() {
           <span>{{
             wireless
               ? "工作区和终端已切换至 Wi-Fi"
-              : "完成配网和 USB 配对后，断开 USB 连接即可使用无线控制。"
+              : "USB 串口可保持连接；「无线投屏」可独立填写或查找 Wi-Fi 目标，无需切换主连接。使用 Wi-Fi 控制时再断开 USB。"
           }}</span>
           <button v-if="!wireless" class="outline" :disabled="busy || uploading || flashing" @click="pair">
             {{ paired ? "重新配对" : "USB 配对" }}

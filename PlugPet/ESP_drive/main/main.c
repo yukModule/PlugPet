@@ -116,6 +116,7 @@
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
 #include "esp_attr.h"
+#include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
@@ -177,7 +178,7 @@ static void protocol_write(const char *data, size_t len)
 #define IMAGE_MEMORY_CAPS     (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 
 /* 后台预加载分片：每次只做一小步，保证动画播放不被长时间阻塞 */
-#define ANIM_JOB_IO_CHUNK     8192   /* 每步从 SD 读取的字节数 */
+#define ANIM_JOB_IO_CHUNK     32768  /* 每步从 SD 读取的字节数 */
 #define ANIM_JOB_PREP_ROWS    8      /* 每步最近邻缩放的行数 */
 #define ANIM_JOB_PUMP_MS      4      /* 播放中每轮渲染最多占用的 ms */
 #define ANIM_JOB_PUMP_IDLE_MS 10     /* 空闲时每轮渲染最多占用的 ms */
@@ -409,7 +410,7 @@ typedef struct {
 
 /*
  * 每个 [anim:X] 的独立资源缓存：基础帧（不镜像）+ x/y/xy 三种镜像变体，
- * 全部在 PSRAM。常驻/预加载/播放共用，切换动画不读 SD。
+ * 短动画缓存整段，长动画缓存首帧，其余按播放顺序读取。
  */
 typedef struct {
     bool valid;
@@ -451,6 +452,8 @@ typedef struct {
     int mirror_mode;        /* 1..3；>= MIRROR_MODE_COUNT 表示完成 */
     int mirror_frame;
     int fd;
+    DWORD *raw_clmt;        /* 流式帧的连续簇映射：Word0 长度，之后 len/start 对 */
+    bool raw;
     char path[SYS_PATH_MAX + 32];
     img_buf_t *dst;         /* 当前基础帧的目标缓冲 */
     uint8_t hdr[IMG_HEADER_SIZE];
@@ -462,9 +465,9 @@ typedef struct {
     int scale_w, scale_h, scale_y;
     size_t added;           /* 基础帧累计字节 */
     size_t mirror_added;    /* 当前镜像模式累计字节 */
-    bool room_reserved, compact, startup;
+    bool room_reserved, streaming, startup, raw_first;
     int64_t started_us;
-    uint32_t open_us, read_us, crc_us, copy_us, compact_us, lcd_us, bytes_read;
+    uint32_t open_us, read_us, crc_us, copy_us, lcd_us, bytes_read;
 } anim_load_job_t;
 
 typedef enum {
@@ -527,6 +530,22 @@ static sys_cfg_t s_cfg;
 
 static lv_img_dsc_t s_frame_dsc[SYS_MAX_CACHED_FRAMES];  /* 当前播放动画的描述符 */
 static int s_anim_frame_count;
+/*
+ * Slot zero stays in anim_cache_t.base[0]. Slots 1 and 2 are ping-pong
+ * buffers for the next streamed frame, so decoding never overwrites the
+ * pixels currently passed to LVGL. Only the render task owns these buffers.
+ */
+static struct {
+    img_buf_t buf[3];
+    size_t reserved[3];
+    int mode, visible, ready;
+} s_stream;
+/* Built once per playback: per-frame start cluster and exact file size. */
+static struct {
+    int anim, count;
+    uint32_t *first, *size;
+    FATFS *fs;
+} s_stream_index;
 static anim_cache_t s_anim_cache[SYS_MAX_ANIMS];         /* 每个动画独立的 PSRAM 缓存 */
 static size_t s_anim_cache_bytes;                        /* 所有动画缓存占用（像素字节） */
 static anim_load_job_t s_anim_job;                       /* 后台预加载任务（一次一个） */
@@ -560,7 +579,8 @@ static sys_cmd_t s_boot_play;
 static bool s_boot_anim_pending;
 static int64_t s_app_start_us;
 static unsigned s_boot_logo_ms, s_boot_play_ms, s_boot_load_ms, s_boot_read_ms;
-static DMA_ATTR uint8_t s_anim_read_buf[ANIM_JOB_IO_CHUNK];
+static DMA_ATTR uint8_t s_anim_read_buf[ANIM_JOB_IO_CHUNK]
+    __attribute__((aligned(64)));
 
 /* One outstanding read. Only the render task owns the file, cache and LVGL.
  * The worker borrows the fd and destination until it signals completion. */
@@ -3538,11 +3558,34 @@ static void anim_frames_drop(img_buf_t *frames, int count)
     free(frames);
 }
 
+static void anim_stream_index_clear(void)
+{
+    free(s_stream_index.first);
+    free(s_stream_index.size);
+    memset(&s_stream_index, 0, sizeof(s_stream_index));
+}
+
+static void anim_stream_reset(void)
+{
+    if (s_anim_job.streaming || s_anim_job.raw_first) {
+        anim_job_abort(false);
+    }
+    anim_stream_index_clear();
+    for (int i = 1; i <= 2; ++i) {
+        size_t reserved = s_stream.reserved[i];
+        img_buf_release(&s_stream.buf[i]);
+        s_anim_cache_bytes = s_anim_cache_bytes >= reserved
+            ? s_anim_cache_bytes - reserved : 0;
+    }
+    memset(&s_stream, 0, sizeof(s_stream));
+}
+
 static void anim_stop_playing(bool hide)
 {
     if (hide && s_anim_img != NULL) {
         lv_obj_add_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
     }
+    anim_stream_reset();
     s_anim_active = false;
 }
 
@@ -3738,6 +3781,335 @@ static bool anim_cache_build_mirror(anim_cache_t *c, int mode)
 
 /* ---------------- 后台预加载任务（pl:anim 分片执行，不阻塞播放） ---------------- */
 
+/*
+ * FatFS 遇到小簇卷（这里是 512 B 簇）时，一次 f_read 也只能按簇逐个发起
+ * SD 读取，而且每帧 f_open 都要从头扫描长文件名目录。流式播放开始时
+ * 顺序读一遍目录，记下每帧的起始簇和大小；之后直接沿 FAT 链生成连续
+ * 簇范围，用内部 DMA 块批量读取物理扇区。任何一步失败都由调用方回退 VFS。
+ */
+static void anim_raw_close(anim_load_job_t *j)
+{
+    free(j->raw_clmt);
+    j->raw_clmt = NULL;
+    j->raw = false;
+}
+
+/* f_readdir() 返回后窗口里还保留着刚返回的短目录项；按 8.3 名和大小定位它。 */
+static bool anim_dir_read_entry(const FATFS *fs, const FILINFO *info,
+                                uint32_t *cluster, uint32_t *size)
+{
+    const char *alt = info->altname[0] ? info->altname : info->fname;
+    const char *dot = strrchr(alt, '.');
+    size_t base_len = dot ? (size_t)(dot - alt) : strlen(alt);
+    size_t ext_len = dot ? strlen(dot + 1) : 0;
+    if (base_len == 0 || base_len > 8 || ext_len > 3) {
+        return false;
+    }
+    char sfn[11];
+    memset(sfn, ' ', sizeof(sfn));
+    for (size_t i = 0; i < base_len; i++) {
+        sfn[i] = (char)toupper((unsigned char)alt[i]);
+    }
+    for (size_t i = 0; i < ext_len; i++) {
+        sfn[8 + i] = (char)toupper((unsigned char)dot[1 + i]);
+    }
+    for (uint32_t off = 0; off + 32 <= fs->ssize; off += 32) {
+        const BYTE *de = fs->win + off;
+        if (de[0] == 0 || de[0] == 0xE5 || (de[11] & 0x3F) == 0x0F ||
+            rd_u32_le(de + 28) != (uint32_t)info->fsize) {
+            continue;
+        }
+        bool match = true;
+        for (int i = 0; i < 11; i++) {
+            unsigned char c = de[i];
+            if (c == 0x05) c = 0xE5;
+            if (toupper(c) != (unsigned char)sfn[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        uint32_t hi = ((uint32_t)de[21] << 8) | de[20];
+        uint32_t lo = ((uint32_t)de[27] << 8) | de[26];
+        uint32_t clst = (hi << 16) | lo;
+        if (clst < 2) {
+            continue;
+        }
+        *cluster = clst;
+        *size = rd_u32_le(de + 28);
+        return true;
+    }
+    return false;
+}
+
+static bool anim_stream_index_ensure(int idx)
+{
+    if (s_stream_index.first != NULL && s_stream_index.anim == idx) {
+        return true;
+    }
+    anim_stream_index_clear();
+    if (idx < 0 || idx >= SYS_MAX_ANIMS || s_sd_card == NULL ||
+        !s_sd_mounted) {
+        return false;
+    }
+    const anim_cfg_t *a = &s_cfg.anims[idx];
+    if (!a->valid || a->frames <= 0 || a->frames > 999) {
+        return false;
+    }
+    BYTE drive = ff_diskio_get_pdrv_card(s_sd_card);
+    char dir_path[SYS_PATH_MAX + 48];
+    int path_len = snprintf(dir_path, sizeof(dir_path), "%u:/%s",
+                            (unsigned)drive, a->dir);
+    if (path_len <= 0 || path_len >= (int)sizeof(dir_path)) {
+        return false;
+    }
+    uint32_t *first = calloc((size_t)a->frames, sizeof(*first));
+    uint32_t *sizes = calloc((size_t)a->frames, sizeof(*sizes));
+    FF_DIR *dir = calloc(1, sizeof(*dir));
+    FILINFO *info = calloc(1, sizeof(*info));
+    if (first == NULL || sizes == NULL || dir == NULL || info == NULL ||
+        f_opendir(dir, dir_path) != FR_OK) {
+        free(first);
+        free(sizes);
+        free(dir);
+        free(info);
+        return false;
+    }
+    FATFS *fs = dir->obj.fs;
+    int found = 0;
+    while (f_readdir(dir, info) == FR_OK && info->fname[0] != '\0') {
+        if (info->fattrib & AM_DIR) {
+            continue;
+        }
+        const char *name = info->fname;
+        size_t plen = strlen(a->prefix);
+        size_t nlen = strlen(name);
+        const size_t tail = 7;  /* ".espimg" */
+        if (nlen <= plen + tail + 1 || !ascii_ieq_n(name, a->prefix, plen) ||
+            name[plen] != '_' || !ascii_ieq(name + nlen - tail, ".espimg")) {
+            continue;
+        }
+        long number = 0;
+        bool digits = true;
+        for (size_t k = plen + 1; k < nlen - tail; k++) {
+            if (!isdigit((unsigned char)name[k]) || number > 100000) {
+                digits = false;
+                break;
+            }
+            number = number * 10 + (name[k] - '0');
+        }
+        int frame = digits ? (int)number - a->start : -1;
+        if (frame < 0 || frame >= a->frames || first[frame] != 0) {
+            continue;
+        }
+        uint32_t cluster, size;
+        if (!anim_dir_read_entry(fs, info, &cluster, &size)) {
+            continue;
+        }
+        if (cluster < 2 || size <= IMG_HEADER_SIZE ||
+            size > IMG_MAX_DATA_SIZE + IMG_HEADER_SIZE) {
+            continue;
+        }
+        first[frame] = cluster;
+        sizes[frame] = size;
+        found++;
+    }
+    f_closedir(dir);
+    free(dir);
+    free(info);
+    if (fs == NULL || fs->fs_type != FS_FAT32 || found != a->frames) {
+        ESP_LOGW(TAG, "stream index [%d]: found %d/%d frame file(s)",
+                 idx, found, a->frames);
+        free(first);
+        free(sizes);
+        return false;
+    }
+    s_stream_index.anim = idx;
+    s_stream_index.count = a->frames;
+    s_stream_index.first = first;
+    s_stream_index.size = sizes;
+    s_stream_index.fs = fs;
+    ESP_LOGI(TAG, "stream index [%d]: %d frame file(s)", idx, found);
+    return true;
+}
+
+static bool anim_raw_fat32_next(FATFS *fs, uint32_t cluster, uint8_t *io_buf,
+                                size_t capacity, uint32_t *window_first,
+                                uint32_t *window_count, uint32_t *next)
+{
+    uint32_t entry_sector = (cluster * 4u) / fs->ssize;
+    if (entry_sector >= fs->fsize) {
+        return false;
+    }
+    if (cluster < *window_first || cluster - *window_first >= *window_count) {
+        uint32_t sectors = (uint32_t)(capacity / fs->ssize);
+        if (sectors == 0) {
+            return false;
+        }
+        uint32_t available = fs->fsize - entry_sector;
+        if (sectors > available) {
+            sectors = available;
+        }
+        uint64_t lba = (uint64_t)fs->fatbase + entry_sector;
+        if (lba > UINT32_MAX) {
+            return false;
+        }
+        esp_err_t err = sdmmc_read_sectors(s_sd_card, io_buf, (uint32_t)lba,
+                                            sectors);
+        if (err != ESP_OK) {
+            return false;
+        }
+        *window_first = (uint32_t)(((uint64_t)entry_sector * fs->ssize) / 4u);
+        *window_count = (uint32_t)(((uint64_t)sectors * fs->ssize) / 4u);
+    }
+    if (cluster < *window_first) {
+        return false;
+    }
+    uint32_t offset = (cluster - *window_first) * 4u;
+    if ((uint64_t)offset + 4u > (uint64_t)*window_count * 4u) {
+        return false;
+    }
+    *next = rd_u32_le(io_buf + offset) & 0x0FFFFFFFu;
+    return true;
+}
+
+static bool anim_raw_map(anim_load_job_t *j)
+{
+    if (j->raw_clmt != NULL) {
+        return j->raw;
+    }
+    if (!anim_stream_index_ensure(j->idx) || j->frame < 0 ||
+        j->frame >= s_stream_index.count) {
+        return false;
+    }
+    FATFS *fs = s_stream_index.fs;
+    if (fs == NULL || fs->fs_type != FS_FAT32 || fs->csize == 0 ||
+        fs->ssize == 0) {
+        return false;
+    }
+    uint32_t first = s_stream_index.first[j->frame];
+    uint32_t file_size = s_stream_index.size[j->frame];
+    uint32_t cluster_bytes = (uint32_t)fs->csize * fs->ssize;
+    if (first < 2 || first >= fs->n_fatent || cluster_bytes == 0) {
+        return false;
+    }
+    uint32_t clusters = (file_size + cluster_bytes - 1) / cluster_bytes;
+    size_t words = 1u + 2u * (size_t)clusters;
+    DWORD *table = clusters ? malloc(words * sizeof(*table)) : NULL;
+    if (table == NULL) {
+        return false;
+    }
+    uint8_t *io_buf = s_boot_dma ? s_boot_dma : s_anim_read_buf;
+    size_t capacity = s_boot_dma ? BOOT_DMA_SIZE : ANIM_JOB_IO_CHUNK;
+    uint32_t window_first = UINT32_MAX, window_count = 0;
+    uint32_t run_start = first, run_len = 1, cluster = first;
+    size_t used = 1;
+    bool ok = true;
+    for (uint32_t i = 1; i < clusters && ok; i++) {
+        uint32_t next;
+        if (!anim_raw_fat32_next(fs, cluster, io_buf, capacity, &window_first,
+                                 &window_count, &next) ||
+            next < 2 || next >= fs->n_fatent) {
+            ok = false;
+            break;
+        }
+        if (next == cluster + 1) {
+            run_len++;
+        } else {
+            if (used + 2 > words) {
+                ok = false;
+                break;
+            }
+            table[used++] = (DWORD)run_len;
+            table[used++] = (DWORD)run_start;
+            run_start = next;
+            run_len = 1;
+        }
+        cluster = next;
+    }
+    if (ok && used + 2 <= words) {
+        table[used++] = (DWORD)run_len;
+        table[used++] = (DWORD)run_start;
+        table[0] = (DWORD)used;
+    } else {
+        ok = false;
+    }
+    if (!ok) {
+        free(table);
+        return false;
+    }
+    j->raw_clmt = table;
+    j->raw = true;
+    return true;
+}
+
+/*
+ * 把文件偏移换算成 SD 物理扇区、连续簇剩余字节。只接受仍位于当前
+ * 连续片段的读取；调用方用它约束单次 sdmmc_read_sectors 的范围。
+ */
+static bool anim_raw_slice(const anim_load_job_t *j, uint32_t offset,
+                           uint32_t *lba, uint32_t *remaining)
+{
+    const FATFS *fs = s_stream_index.fs;
+    uint32_t cluster_bytes = (uint32_t)fs->csize * fs->ssize;
+    const DWORD *table = j->raw_clmt;
+    uint64_t pos = 0;
+    for (DWORD i = 1; i + 1 < table[0]; i += 2) {
+        uint64_t bytes = (uint64_t)table[i] * cluster_bytes;
+        if ((uint64_t)offset >= pos && (uint64_t)offset < pos + bytes) {
+            DWORD first = table[i + 1];
+            if (first < 2) {
+                return false;
+            }
+            uint64_t delta = (uint64_t)offset - pos;
+            uint64_t sector = (uint64_t)fs->database +
+                              ((uint64_t)(first - 2) * fs->csize) +
+                              delta / fs->ssize;
+            if (sector > UINT32_MAX) {
+                return false;
+            }
+            *lba = (uint32_t)sector;
+            *remaining = (uint32_t)(pos + bytes - offset);
+            return true;
+        }
+        pos += bytes;
+    }
+    return false;
+}
+
+/* 小段随机读取（用于文件头）：仍使用连续簇映射和内部 DMA 缓冲。 */
+static ssize_t anim_raw_read(anim_load_job_t *j, uint32_t offset, uint8_t *dst,
+                             size_t size)
+{
+    FATFS *fs = s_stream_index.fs;
+    uint8_t *io_buf = s_boot_dma ? s_boot_dma : s_anim_read_buf;
+    size_t capacity = s_boot_dma ? BOOT_DMA_SIZE : ANIM_JOB_IO_CHUNK;
+    size_t done = 0;
+    while (done < size) {
+        uint32_t lba, fragment_left;
+        if (!anim_raw_slice(j, offset, &lba, &fragment_left)) {
+            return -1;
+        }
+        size_t lead = offset % fs->ssize;
+        size_t n = size - done;
+        if (n > fragment_left) n = fragment_left;
+        if (n > capacity - lead) n = capacity - lead;
+        uint32_t sectors = (uint32_t)((lead + n + fs->ssize - 1) / fs->ssize);
+        int64_t before = esp_timer_get_time();
+        esp_err_t err = sdmmc_read_sectors(s_sd_card, io_buf, lba, sectors);
+        j->read_us += esp_timer_get_time() - before;
+        if (err != ESP_OK) {
+            return -1;
+        }
+        memcpy(dst + done, io_buf + lead, n);
+        done += n;
+        offset += (uint32_t)n;
+    }
+    return (ssize_t)done;
+}
+
 /* 取消/放弃当前任务；failed=true 表示读取失败（日志区分，行为一致） */
 static void anim_job_abort(bool failed)
 {
@@ -3746,12 +4118,24 @@ static void anim_job_abort(bool failed)
         return;
     }
     int idx = j->idx;
+    int frame = j->frame;
     boot_read_drain();
     if (j->fd >= 0) {
         close(j->fd);
     }
     free(j->scale_out);
+    anim_raw_close(j);
+    bool streaming = j->streaming;
     memset(j, 0, sizeof(*j));
+    if (streaming) {
+        s_stream.ready = 0;
+        if (failed) {
+            ESP_LOGE(TAG, "anim [%d] stream frame %d failed, holding last frame",
+                     idx, frame);
+            s_anim_active = false;
+        }
+        return; // Keep the visible pixels and the cached first frame alive.
+    }
 
     if (failed) {
         ESP_LOGE(TAG, "preload anim [%d]: failed, partial cache dropped", idx);
@@ -3768,36 +4152,17 @@ static void anim_job_finish_frame(void)
     anim_cache_t *c = &s_anim_cache[j->idx];
     img_buf_t *b = j->dst;
 
-    // Binary transparency can use LVGL's RGB565 color key without changing TF files.
     b->keyed = false;
-    if (j->compact && b->bpp == 3) {
-        int64_t before = esp_timer_get_time();
-        lv_color_t key = LV_COLOR_CHROMA_KEY;
-        size_t pixels = (size_t)b->w * b->h;
-        for (size_t k = 0; k < pixels; ++k) {
-            const uint8_t *px = b->data + 3 * k;
-            uint16_t color;
-            memcpy(&color, px, sizeof(color));
-            if (px[2] && (px[2] != 255 || color == key.full)) {
-                ESP_LOGE(TAG, "anim [%d] cannot compact frame %d", j->idx, j->frame);
-                anim_job_abort(true);
-                return;
-            }
-            if (!px[2]) {
-                color = key.full;
-            }
-            memcpy(b->data + 2 * k, &color, sizeof(color));
-        }
-        uint8_t *small = realloc(b->data, pixels * 2);
-        if (!small) {
-            anim_job_abort(true);
-            return;
-        }
-        b->data = small;
-        b->cap = pixels * 2;
-        b->bpp = 2;
-        b->keyed = true;
-        j->compact_us += esp_timer_get_time() - before;
+    if (j->streaming) {
+        img_mirror_in_place(b, s_stream.mode & 1, s_stream.mode & 2);
+        s_stream.ready = j->frame;
+        anim_raw_close(j);
+        memset(j, 0, sizeof(*j));
+        return;
+    }
+    if (j->raw) {
+        anim_raw_close(j);
+        j->raw_first = false;
     }
     size_t bytes = (size_t)b->w * b->h * (size_t)img_buf_bpp(b);
     j->added += bytes;
@@ -3824,11 +4189,11 @@ static void anim_job_finish_frame(void)
         s_boot_load_ms = (unsigned)((esp_timer_get_time() - j->started_us) / 1000);
         s_boot_read_ms = j->read_us / 1000;
     }
-    ESP_LOGI(TAG, "profile [%d] ms: total=%u open=%u read=%u crc=%u copy=%u compact=%u lcd=%u bytes=%u",
+    ESP_LOGI(TAG, "profile [%d] ms: total=%u open=%u read=%u crc=%u copy=%u lcd=%u bytes=%u",
              j->idx, (unsigned)((esp_timer_get_time() - j->started_us) / 1000),
              (unsigned)(j->open_us / 1000), (unsigned)(j->read_us / 1000),
              (unsigned)(j->crc_us / 1000), (unsigned)(j->copy_us / 1000),
-             (unsigned)(j->compact_us / 1000), (unsigned)(j->lcd_us / 1000),
+             (unsigned)(j->lcd_us / 1000),
              (unsigned)j->bytes_read);
     ESP_LOGI(TAG, "anim [%d] %s cached: %d frame(s) %ux%u, base %u KB (total %u KB)",
              j->idx, a->name, j->count, c->base[0].w, c->base[0].h,
@@ -3837,7 +4202,7 @@ static void anim_job_finish_frame(void)
     j->phase = ANIM_JOB_MIRROR;
     /* Startup uses the base frames. Leave room for resident resources
        and build other mirror modes on demand. */
-    j->mirror_mode = j->startup ? MIRROR_MODE_COUNT : 1;
+    j->mirror_mode = (j->startup || c->count < a->frames) ? MIRROR_MODE_COUNT : 1;
     j->mirror_frame = 0;
     j->mirror_added = 0;
 }
@@ -3948,6 +4313,22 @@ static bool anim_job_step(void)
     switch (j->phase) {
     case ANIM_JOB_OPEN: {
         anim_frame_path(a, j->frame, j->path, sizeof(j->path));
+        if (!j->streaming) j->dst = &c->base[j->frame];
+        if ((j->streaming || j->raw_first) && anim_raw_map(j)) {
+            j->fd = -1;
+            ssize_t n = anim_raw_read(j, 0, j->hdr, sizeof(j->hdr));
+            if (n != (ssize_t)sizeof(j->hdr)) {
+                ESP_LOGE(TAG, "stream [%d] frame %d: raw header read failed",
+                         j->idx, j->frame);
+                anim_job_abort(true);
+                return false;
+            }
+            j->bytes_read += n;
+            j->hdr_read = (int)sizeof(j->hdr);
+            j->phase = ANIM_JOB_HEADER;
+            return true;
+        }
+        j->raw_first = false;
         int64_t before = esp_timer_get_time();
         j->fd = open(j->path, O_RDONLY);
         j->open_us += esp_timer_get_time() - before;
@@ -3957,29 +4338,28 @@ static bool anim_job_step(void)
             anim_job_abort(true);
             return false;
         }
-        /* Read large aligned blocks into internal RAM so SDMMC can use
-           multi-sector DMA instead of bouncing each sector to PSRAM. */
-        j->dst = &c->base[j->frame];
         j->hdr_read = 0;
         j->phase = ANIM_JOB_HEADER;
         return true;
     }
 
     case ANIM_JOB_HEADER: {
-        int64_t before = esp_timer_get_time();
-        ssize_t n = read(j->fd, j->hdr + j->hdr_read,
-                         sizeof(j->hdr) - (size_t)j->hdr_read);
-        if (n <= 0) {
-            ESP_LOGE(TAG, "preload anim [%d]: %s header read failed",
-                     j->idx, j->path);
-            anim_job_abort(true);
-            return false;
-        }
-        j->read_us += esp_timer_get_time() - before;
-        j->bytes_read += n;
-        j->hdr_read += n;
         if (j->hdr_read < (int)sizeof(j->hdr)) {
-            return true;
+            int64_t before = esp_timer_get_time();
+            ssize_t n = read(j->fd, j->hdr + j->hdr_read,
+                             sizeof(j->hdr) - (size_t)j->hdr_read);
+            if (n <= 0) {
+                ESP_LOGE(TAG, "preload anim [%d]: %s header read failed",
+                         j->idx, j->path);
+                anim_job_abort(true);
+                return false;
+            }
+            j->read_us += esp_timer_get_time() - before;
+            j->bytes_read += n;
+            j->hdr_read += n;
+            if (j->hdr_read < (int)sizeof(j->hdr)) {
+                return true;
+            }
         }
         if (memcmp(j->hdr, "ESPI", 4) != 0 || j->hdr[4] != 1 ||
             (j->hdr[5] != 0 && j->hdr[5] != 1) || j->hdr[6] != 1) {
@@ -4007,30 +4387,39 @@ static bool anim_job_step(void)
         j->expected_crc = rd_u32_le(j->hdr + 16);
         j->scale_w = a->w > 0 ? a->w : w;
         j->scale_h = a->h > 0 ? a->h : h;
-        if (!j->room_reserved) {
-            /* 优先按“基础帧 + x/y/xy 三个变体”预留；大动画放不下时先保证基础帧，
-             * 镜像在 ANIM_JOB_MIRROR 里逐模式尝试（见 anim_job_mirror_step）。 */
-            size_t frame = (size_t)j->scale_w * j->scale_h * (size_t)j->bpp;
-            size_t base_need = frame * (size_t)j->count;
-            size_t total_need = base_need * MIRROR_MODE_COUNT;
-            if (!j->startup && total_need <= SYS_ANIM_CACHE_MAX &&
-                anim_cache_make_room(total_need, j->idx)) {
-                /* 完整预留成功 */
-            } else {
-                if (!j->startup) {
-                    ESP_LOGW(TAG, "anim [%d]: %u B base, %u B with mirrors (cap %u B); "
-                             "load base first",
-                             j->idx, (unsigned)base_need, (unsigned)total_need,
-                             (unsigned)SYS_ANIM_CACHE_MAX);
-                }
-                if (j->bpp == 3 && base_need > SYS_ANIM_CACHE_MAX) {
-                    j->compact = true;
-                    base_need = base_need / 3 * 2;
-                }
-                if (!anim_cache_make_room(base_need, j->idx)) {
+        if (j->scale_w > UINT16_MAX || j->scale_h > UINT16_MAX ||
+            (uint64_t)j->scale_w * j->scale_h * j->bpp > IMG_MAX_DATA_SIZE) {
+            anim_job_abort(true);
+            return false;
+        }
+        if (j->streaming && anim_raw_map(j)) {
+            if (j->fd >= 0) {
+                close(j->fd);
+                j->fd = -1;
+            }
+        }
+        size_t frame = (size_t)j->scale_w * j->scale_h * j->bpp;
+        if (j->streaming) {
+            size_t *reserved = &s_stream.reserved[j->dst - s_stream.buf];
+            size_t need = frame > size ? frame : size;
+            if (need > *reserved) {
+                size_t extra = need - *reserved;
+                if (!anim_cache_make_room(extra, j->idx)) {
                     anim_job_abort(true);
                     return false;
                 }
+                s_anim_cache_bytes += extra;
+                *reserved = need;
+            }
+        } else if (!j->room_reserved) {
+            // Leave half the shared budget available for other actions.
+            if (j->count > 1 && (frame * j->count > SYS_ANIM_CACHE_MAX / 2 ||
+                !anim_cache_make_room(frame * j->count, j->idx))) {
+                c->count = j->count = 1;
+            }
+            if (!anim_cache_make_room(frame * j->count, j->idx)) {
+                anim_job_abort(true);
+                return false;
             }
             j->room_reserved = true;
         }
@@ -4058,7 +4447,7 @@ static bool anim_job_step(void)
         }
         b->bpp = j->bpp;
         j->read_off = 0;
-        j->crc = 0xFFFFFFFFu;
+        j->crc = 0;
         j->phase = ANIM_JOB_PIXELS;
         return true;
     }
@@ -4068,12 +4457,41 @@ static bool anim_job_step(void)
         size_t left = j->pixel_bytes - j->read_off;
         size_t offset = sizeof(j->hdr) + j->read_off;
         size_t capacity = s_boot_dma ? BOOT_DMA_SIZE : ANIM_JOB_IO_CHUNK;
-        size_t skip = offset % capacity;
-        size_t want = left < capacity - skip ? left : capacity - skip;
-        uint8_t *read_buf = (s_boot_dma ? s_boot_dma : s_anim_read_buf) + skip;
+        uint8_t *io_buf = s_boot_dma ? s_boot_dma : s_anim_read_buf;
+        size_t want;
+        uint8_t *read_buf;
         ssize_t n;
         int64_t before;
-        if (s_reader) {
+        if (j->raw) {
+            uint32_t lba, fragment_left;
+            if (!anim_raw_slice(j, (uint32_t)offset, &lba, &fragment_left)) {
+                ESP_LOGE(TAG, "stream [%d] frame %d: raw map miss at %u",
+                         j->idx, j->frame, (unsigned)offset);
+                anim_job_abort(true);
+                return false;
+            }
+            const FATFS *fs = s_stream_index.fs;
+            size_t lead = offset % fs->ssize;
+            want = left;
+            if (want > fragment_left) want = fragment_left;
+            if (want > capacity - lead) want = capacity - lead;
+            uint32_t sectors = (uint32_t)((lead + want + fs->ssize - 1) /
+                                          fs->ssize);
+            before = esp_timer_get_time();
+            esp_err_t err = sdmmc_read_sectors(s_sd_card, io_buf, lba, sectors);
+            j->read_us += esp_timer_get_time() - before;
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "stream [%d] frame %d: raw read failed (%s)",
+                         j->idx, j->frame, esp_err_to_name(err));
+                anim_job_abort(true);
+                return false;
+            }
+            n = (ssize_t)want;
+            read_buf = io_buf + lead;
+        } else if (s_reader) {
+            size_t skip = offset % capacity;
+            want = left < capacity - skip ? left : capacity - skip;
+            read_buf = io_buf + skip;
             if (!s_read_pending) {
                 s_read = (anim_read_t){ .fd = j->fd, .dst = read_buf, .size = want };
                 s_read_pending = true;
@@ -4086,6 +4504,9 @@ static bool anim_job_step(void)
             n = s_read.result;
             j->read_us += s_read.elapsed_us;
         } else {
+            size_t skip = offset % capacity;
+            want = left < capacity - skip ? left : capacity - skip;
+            read_buf = io_buf + skip;
             before = esp_timer_get_time();
             n = read(j->fd, read_buf, want);
             j->read_us += esp_timer_get_time() - before;
@@ -4098,7 +4519,7 @@ static bool anim_job_step(void)
         }
         j->bytes_read += n;
         before = esp_timer_get_time();
-        j->crc = img_crc32_update(j->crc, read_buf, n);
+        j->crc = esp_rom_crc32_le(j->crc, read_buf, (uint32_t)n);
         int64_t copied_at = esp_timer_get_time();
         j->crc_us += copied_at - before;
         memcpy(b->data + j->read_off, read_buf, n);
@@ -4107,9 +4528,11 @@ static bool anim_job_step(void)
         if (j->read_off < j->pixel_bytes) {
             return true;
         }
-        close(j->fd);
-        j->fd = -1;
-        if (~j->crc != j->expected_crc) {
+        if (j->fd >= 0) {
+            close(j->fd);
+            j->fd = -1;
+        }
+        if (j->crc != j->expected_crc) {
             ESP_LOGE(TAG, "preload anim [%d]: %s CRC mismatch", j->idx, j->path);
             anim_job_abort(true);
             return false;
@@ -4231,6 +4654,10 @@ static bool anim_job_begin(int idx)
         return false;
     }
     if (s_anim_job.active) {
+        /* Do not disturb the in-flight read for a live streamed frame. */
+        if (s_anim_job.streaming) {
+            return false;
+        }
         anim_job_abort(false);
     }
     if (c->valid) {
@@ -4239,11 +4666,7 @@ static bool anim_job_begin(int idx)
     }
 
     int count = a->frames;
-    if (count > SYS_MAX_CACHED_FRAMES) {
-        ESP_LOGW(TAG, "anim %d frames=%d > cache limit %d, use first %d",
-                 idx, count, SYS_MAX_CACHED_FRAMES, SYS_MAX_CACHED_FRAMES);
-        count = SYS_MAX_CACHED_FRAMES;
-    }
+    if (count > SYS_MAX_CACHED_FRAMES) count = 1;
     if (count <= 0) {
         return false;
     }
@@ -4264,6 +4687,7 @@ static bool anim_job_begin(int idx)
     s_anim_job.phase = ANIM_JOB_OPEN;
     s_anim_job.idx = idx;
     s_anim_job.count = count;
+    s_anim_job.raw_first = count == 1 && count < a->frames;
 
     ESP_LOGI(TAG, "loading anim [%d] %s: %d frame(s) from SD", idx, a->name,
              count);
@@ -4339,11 +4763,18 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     anim_cfg_t *a = &s_cfg.anims[idx];
 
     /* 播放优先：放弃其它动画的后台预加载，避免内存/时间互相挤占 */
-    if (s_anim_job.active && s_anim_job.idx != idx) {
+    if (s_anim_job.active && (s_anim_job.streaming || s_anim_job.idx != idx)) {
         ESP_LOGI(TAG, "cancel background preload [%d] for play [%d]",
                  s_anim_job.idx, idx);
         anim_job_abort(false);
     }
+    /*
+     * A previous streamed animation may still hold two frame buffers. Drop
+     * them before reserving cache space for the new playback, otherwise stale
+     * decode buffers can make a switch fail even though they are no longer
+     * needed.
+     */
+    anim_stream_reset();
 
     bool was_cached = s_anim_cache[idx].valid;
     int mode = (cmd->mirror_x ? 1 : 0) | (cmd->mirror_y ? 2 : 0);
@@ -4367,6 +4798,7 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         return;
     }
     int count = c->count;
+    int total_frames = a->frames;
     const img_buf_t *active = c->base;
 
     if (mode != 0) {
@@ -4390,7 +4822,7 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         fill_frame_dsc_from(active, i);
     }
 
-    s_anim_frame_count = count;
+    s_anim_frame_count = total_frames;
     s_cur_anim = idx;
     s_cur_frame = 0;
     s_anim_active = true;
@@ -4406,13 +4838,13 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         }
         s_play_stop_frame = -1;
     }
-    if (s_play_stop_frame >= count) {
-        ESP_LOGW(TAG, "stop frame %d >= %d, clamp", s_play_stop_frame, count);
-        s_play_stop_frame = count - 1;
+    if (s_play_stop_frame >= total_frames) {
+        ESP_LOGW(TAG, "stop frame %d >= %d, clamp", s_play_stop_frame, total_frames);
+        s_play_stop_frame = total_frames - 1;
     }
-    if (s_play_clean_frame >= count) {
-        ESP_LOGW(TAG, "clean frame %d >= %d, clamp", s_play_clean_frame, count);
-        s_play_clean_frame = count - 1;
+    if (s_play_clean_frame >= total_frames) {
+        ESP_LOGW(TAG, "clean frame %d >= %d, clamp", s_play_clean_frame, total_frames);
+        s_play_clean_frame = total_frames - 1;
     }
     s_play_back = cmd->report_back;
     s_play_reported = false;
@@ -4429,6 +4861,12 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     }
 
     lv_img_set_src(s_anim_img, &s_frame_dsc[0]);
+    s_stream.mode = mode;
+    if (count < a->frames) {
+        ESP_LOGI(TAG, "anim [%d] streaming %d frames (%d cached, %s)",
+                 idx, total_frames, count,
+                 mode == 0 ? "no mirror" : (mode == 3 ? "xy" : (mode == 1 ? "x" : "y")));
+    }
     lv_obj_set_pos(s_anim_img, x, y);
     lv_obj_clear_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
     if (startup) {
@@ -4457,14 +4895,45 @@ static void anim_tick(void)
         s_anim_img == NULL) {
         return;
     }
+    int next = (s_cur_frame + 1) % s_anim_frame_count;
+    int slot = next;
+    bool streaming = s_anim_cache[s_cur_anim].count < s_anim_frame_count;
+    if (streaming && next != 0) {
+        slot = s_stream.visible == 1 ? 2 : 1;
+        if (s_stream.ready != next) {
+            if (s_anim_job.active && !s_anim_job.streaming) {
+                /*
+                 * A background preload and a streamed frame share the single
+                 * read job. Playback wins: cancel the preload instead of
+                 * stalling the streamed animation until the whole preload ends.
+                 */
+                ESP_LOGI(TAG, "stream [%d]: cancel preload [%d] for frame %d",
+                         s_cur_anim, s_anim_job.idx, next);
+                anim_job_abort(false);
+            }
+            if (!s_anim_job.active) {
+                s_anim_job = (anim_load_job_t){
+                    .active = true, .streaming = true, .phase = ANIM_JOB_OPEN,
+                    .idx = s_cur_anim, .frame = next, .count = s_anim_frame_count,
+                    .fd = -1, .dst = &s_stream.buf[slot],
+                    .started_us = esp_timer_get_time(),
+                };
+            }
+            return; // Pump in bounded slices; do not advance the clock or cycle count.
+        }
+    }
     TickType_t now = xTaskGetTickCount();
     if ((int32_t)(now - s_next_tick) < 0) {
         return;
     }
 
     anim_cfg_t *a = &s_cfg.anims[s_cur_anim];
-    int next = s_cur_frame + 1;
-    if (next >= s_anim_frame_count) {
+    if (streaming) {
+        if (slot) fill_frame_dsc_from(s_stream.buf, slot);
+        s_stream.visible = slot;
+        s_stream.ready = 0;
+    }
+    if (!next) {
         s_play_cycles++;
         bool completed = (s_play_times > 0 &&
                           s_play_cycles >= s_play_times &&
@@ -4494,7 +4963,7 @@ static void anim_tick(void)
                                              : s_play_stop_frame;
         if (target >= 0 && next == target) {
             s_cur_frame = next;
-            lv_img_set_src(s_anim_img, &s_frame_dsc[next]);
+            lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
             s_anim_active = false;
             if (s_play_clean_frame >= 0) {
                 lv_obj_add_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
@@ -4508,7 +4977,7 @@ static void anim_tick(void)
     }
 
     s_cur_frame = next;
-    lv_img_set_src(s_anim_img, &s_frame_dsc[next]);
+    lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
     lv_timer_ready(_lv_disp_get_refr_timer(s_lv_disp));
     ui_refresh();
 
@@ -4612,6 +5081,11 @@ static void report_ram(bool reply)
                      c->pinned ? " pinned" : "");
         }
     }
+    if (s_stream.reserved[1] || s_stream.reserved[2]) {
+        ESP_LOGI(TAG, "  stream buffers: %u KB reserved, ready=%d visible=%d",
+                 (unsigned)((s_stream.reserved[1] + s_stream.reserved[2]) / 1024),
+                 s_stream.ready, s_stream.visible);
+    }
 
     if (reply && s_uart_ready) {
         char msg[32];
@@ -4634,7 +5108,10 @@ static void cmd_preload(const sys_cmd_t *cmd)
         }
         /* 关键：预加载放到后台分片执行，播放中的动画不会停住 */
         if (!anim_job_begin(n)) {
-            if (!s_anim_job.active && !s_anim_cache[n].valid) {
+            if (s_anim_job.active && s_anim_job.streaming) {
+                ESP_LOGW(TAG, "preload anim [%d]: busy while streaming anim [%d]",
+                         n, s_cur_anim);
+            } else if (!s_anim_job.active && !s_anim_cache[n].valid) {
                 ESP_LOGE(TAG, "preload anim [%d] %s failed", n,
                          s_cfg.anims[n].name);
             }
@@ -4809,9 +5286,13 @@ static void cmd_unload(const sys_cmd_t *cmd)
             return;
         }
         if (s_anim_job.active && s_anim_job.idx == n) {
+            bool streaming = s_anim_job.streaming;
             anim_job_abort(false);
-            ESP_LOGI(TAG, "ul:anim,%d: background preload cancelled", n);
-            return;
+            if (!streaming) {
+                ESP_LOGI(TAG, "ul:anim,%d: background preload cancelled", n);
+                return;
+            }
+            /* A streaming read belongs to the live animation, not a preload. */
         }
         anim_cache_t *c = &s_anim_cache[n];
         if (!c->valid) {
@@ -5564,7 +6045,9 @@ static void diag_start(const char *command)
         diag_line("sd:error,%s", s_sd_mounted ? "flash" : "card");
         return;
     }
-    if (cfg_text || s_anim_job.active || atomic_load(&s_testing)) {
+    if (cfg_text || s_anim_job.active || atomic_load(&s_testing) ||
+        (s_anim_active && s_cur_anim >= 0 && s_cur_anim < SYS_MAX_ANIMS &&
+         s_anim_cache[s_cur_anim].count < s_anim_frame_count)) {
         diag_line("sd:error,busy");
         return;
     }
