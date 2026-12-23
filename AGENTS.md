@@ -47,7 +47,8 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 ## 设备、资源与协议
 
 - ESP32-S3 N16R8，16 MiB Flash、8 MiB Octal PSRAM，LVGL 8.4。SPI 屏 SCLK/MOSI/CS/DC/RST/BL 对应 GPIO 12/11/10/9/8/3。四位 SDMMC 的 CLK/CMD/D0/D1/D2/D3 对应 15/16/17/18/21/14。左、中、右电容键接 4/5/6，开机校准时松手。
-- [release/sdcard/config.txt](release/sdcard/config.txt) 是发布工作副本。将 `release/sdcard/` 内的内容放到 FAT32 TF 卡根目录。资源路径相对卡根目录，编号取自配置段。动画 0–15，静态图和界面各 0–7。保留用户资源，挂载失败时不要自动格式化。
+- [release/sdcard/config.txt](release/sdcard/config.txt) 是发布工作副本，也是本地 PC 的 sdcard 母本。将 `release/sdcard/` 内的内容放到 FAT32 TF 卡根目录。资源路径相对卡根目录，编号取自配置段。动画 0–15，静态图和界面各 0–7。保留用户资源，挂载失败时不要自动格式化。
+- **本地 sdcard 同步**：每次制作素材、整理资源或调整配置后，除了写入设备，还必须把最终文件和配置按相同相对路径同步到本地 `release/sdcard/`（包括新增素材以及修改、删除后的目录状态）。不要只保存在浏览器草稿、临时目录、设备或 Wi-Fi 上传结果里。这样用户既可以把 `release/sdcard/` 全部内容直接拷到 TF 卡根目录，也可以在工作区选择这些素材通过 Wi-Fi 写卡。不得用旧模板或构建产物覆盖用户已有的资源修改。
 - UART0 使用 115200 8N1，调试建议以 LF 结尾。保留固定命令即时识别及静默提交机制，见 `line_ready_short()` 和 `input_task()`。握手 `cn:esp` → `bk:esp`。查询用 `cn:touch`、`cn:ram`、`sa:list`。
 - `sa:<编号>` 播动画，完整字段为 `sa:index,x,y,m,times,stop,clean,back[,ov]`，省略中间参数时保留逗号。`su:<编号>` 显示界面，扩展为 `su:index[,lv[,ov[,x,y]]]`；`pl:img,<编号>` 预载图片，完整 7 个参数可即时定位/缩放/镜像/叠加显示。`ml:c`、`ml:k` 管理动态组件，`pl`、`ul` 管理缓存，`sr` 重读配置并重建资源；叠加与旧格式兼容规则见下方“资源显示指令”。
 - 配套固件支持 `cfg:read` 回读配置、`cfg:begin/data/end` 分块写入配置、`cfg:web` 增量写入界面 TXT。保留备份、版本冲突检查、CRC32 和回读校验。超时后先回读。动画帧、图片、字体通过读卡器复制。历史 `DL_SD` 二进制上传流程已停用。
