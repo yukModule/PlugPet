@@ -59,6 +59,7 @@ PlugPet 是 ESP32-S3 插件化电子桌宠。Windows 上的 M 插件识别行为
 - 保持整帧 DMA 缓冲和异步刷屏完成同步。当前 16 位色开启 `LV_COLOR_16_SWAP`，ESPIMG 的 RGB565 已按面板字节序保存，不要再次交换。保持屏幕不透明，透明素材用独立 alpha 通道。
 - PSRAM 动画缓存预算 6 MiB，优先淘汰非常驻、非当前播放的缓存。释放前解除 LVGL 引用。保持 `anim_load_pump()` 分片预加载，播放时复用内存帧。`[always]` 资源受保护，`ul:all` 还会清除所有动态组件。
 - **长动画播放**：WebUI 的 `src/media.ts` 和固件都允许最多 999 帧。不超过 64 帧且能放入动画缓存预算一半的动画会整段缓存；超过 64 帧或超出预算时只缓存首帧，其余帧用两块 PSRAM 缓冲流式读取，镜像在解码时应用。FAT32 TF 卡上的流式路径用一次目录索引和 FAT 连续簇映射，以 32 KB 内部 DMA 缓冲直读扇区，CRC32 用 `esp_rom_crc32_le`，首帧也走该路径；映射失败回退 VFS。排查卡顿时检查首帧后的缺帧/CRC 日志、TF 读取速度和帧间隔，并用实机 90 帧/240×240 场景验收。
+- **实时信号**：画布 `label` / `button` / `bar` / `arc` 可设 `signal=clock|cpu|ram|psram|flash|wifi`；`bar` / `arc` 用 0–100 百分比，文字和按钮用 `text` 模板（`{value}`、`{name}`）或时钟 `strftime` 格式，导入旧 `rtc=1` 转为 `clock`。信号定义集中在 `PC_Assistant_WebUI/src/signals.ts`，固件控件解析与刷新位于 `ESP_drive/main/main.c`，CPU 依赖 FreeRTOS 运行时间统计；新增信号须同步两端、文档和往返测试，并升级 `PlugPet/VERSION` 及发布清单。
 
 ## 联调与交付
 

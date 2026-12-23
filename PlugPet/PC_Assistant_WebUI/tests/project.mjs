@@ -17,7 +17,7 @@ test("图片、圆弧、折线往返与越界检查", () => {
   p.layers[0].text = "../invalid.espimg";
   assert.throws(() => compile(p));
 });
-test("时钟样例导入并保留 RTC 和位置", () => {
+test("时钟样例迁移为时间信号并保留位置", () => {
   const text = readFileSync(
     new URL("../../../release/sdcard/ui/clock.txt", import.meta.url),
     "utf8",
@@ -26,7 +26,7 @@ test("时钟样例导入并保留 RTC 和位置", () => {
   assert.equal(p.layers.length, 6);
   assert.equal(p.layers[0].x, 43);
   assert.equal(p.layers[1].text, "%H:%M:%S");
-  assert.equal(compile(p).match(/rtc=1/g).length, 3);
+  assert.equal(compile(p).match(/signal=clock/g).length, 3);
 });
 test("四类可见组件导出再导入", () => {
   const p = example();
@@ -63,7 +63,7 @@ test("导出固件格式并跳过隐藏图层", () => {
     make("rect"),
   ];
   const s = compile(p);
-  assert.match(s, /\[label\][^[]*rtc=1/);
+  assert.match(s, /\[label\][^[]*signal=clock/);
   assert(!s.includes("[button]"));
   assert(s.indexOf("[bar]") < s.indexOf("[rect]"));
 });

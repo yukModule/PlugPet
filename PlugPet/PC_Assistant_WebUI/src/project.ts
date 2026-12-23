@@ -1,3 +1,11 @@
+import {
+  canSignal,
+  signalAllows,
+  signalById,
+  signalTemplateError,
+  type SignalId,
+} from "./signals.ts";
+
 export const kinds = [
   "label",
   "rect",
@@ -26,6 +34,7 @@ export type Layer = {
   bg: string;
   color: string;
   text: string;
+  signal?: SignalId;
   font: number;
   radius: number;
   value: number;
@@ -97,6 +106,7 @@ export function example(): Project {
       make("label", {
         name: "时间",
         text: "%H:%M",
+        signal: "clock",
         x: 40,
         y: 154,
         w: 160,
@@ -106,6 +116,7 @@ export function example(): Project {
       make("label", {
         name: "日期",
         text: "%m / %d",
+        signal: "clock",
         x: 50,
         y: 198,
         w: 140,
@@ -128,6 +139,14 @@ export function validate(p: Project) {
   )
     throw Error("工程格式或图层数量不正确");
   for (const a of p.layers) {
+    if (
+      a.kind === "label" &&
+      !a.signal &&
+      typeof a.text === "string" &&
+      /%[YmdHMS]/.test(a.text)
+    ) {
+      a.signal = "clock";
+    }
     if (
       a.kind === "image" &&
       (typeof a.text !== "string" ||
@@ -174,6 +193,15 @@ export function validate(p: Project) {
       a.value > 100
     )
       throw Error("图层属性无效或超出 240 × 240 画布");
+    if (a.signal !== undefined) {
+      const signal = signalById(a.signal);
+      if (!signal || !signalAllows(signal.id, a.kind))
+        throw Error("该控件类型不支持所选信号");
+      if (a.kind === "label" || a.kind === "button") {
+        const error = signalTemplateError(signal.id, a.kind, a.text);
+        if (error) throw Error(error);
+      }
+    }
   }
   return p;
 }
@@ -213,7 +241,6 @@ export function compile(p: Project) {
         align: "center",
         valign: "center",
       });
-      if (a.kind === "label" && /%[YmdHMS]/.test(a.text)) fields.rtc = 1;
     }
     if (a.kind === "bar" || a.kind === "arc")
       Object.assign(fields, {
@@ -222,6 +249,7 @@ export function compile(p: Project) {
         max: 100,
         value: a.value,
       });
+    if (a.signal) fields.signal = a.signal;
     if (a.bind) fields.bind = a.bind;
     blocks.push(
       "[" +
@@ -271,6 +299,18 @@ export function importUI(text: string, name: string): Project {
       layer.bind = value;
       continue;
     }
+    if (key === "signal") {
+      if (!layer || !signalAllows(value, layer.kind) || layer.signal)
+        throw invalid();
+      layer.signal = value as SignalId;
+      continue;
+    }
+    if (key === "rtc") {
+      if (!layer || layer.kind !== "label" || layer.signal || value !== "1")
+        throw invalid();
+      layer.signal = "clock";
+      continue;
+    }
     if (key === "bg" || key === "color" || key === "ind") {
       if (!/^#?[0-9a-f]{6}$/i.test(value)) throw invalid();
       const color = "#" + value.replace(/^#/, "");
@@ -318,7 +358,6 @@ export function importUI(text: string, name: string): Project {
       Object.assign(layer, { [key]: Number(value) });
     } else if (!(
       ((key === "align" || key === "valign") && value === "center") ||
-      (key === "rtc" && value === "1" && layer.kind === "label") ||
       (layer.kind === "line" && key === "rounded" && value === "1") ||
       (layer.kind === "arc" &&
         ((key === "start_angle" && value === "135") ||

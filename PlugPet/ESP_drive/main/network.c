@@ -536,6 +536,11 @@ static bool save(void) {
 }
 static void on_time(struct timeval *tv) { synced = true; network_printf("net:time,sntp\n"); }
 bool network_time_valid(void) { return synced; }
+int network_wifi_rssi(void) {
+    wifi_ap_record_t ap = {0};
+    if (!started || !atomic_load(&online) || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return -127;
+    return ap.rssi;
+}
 static void timezone_apply(void) {
     char tz[32];
     snprintf(tz, sizeof(tz), "UTC%c%d:%02d", cfg.zone >= 0 ? '-' : '+', abs(cfg.zone)/60, abs(cfg.zone)%60);

@@ -18,6 +18,7 @@ import {
   AlignEndHorizontal,
   Image as Picture,
   Gauge,
+  Activity,
   ChartLine,
   Layers,
   PanelsTopLeft,
@@ -64,7 +65,6 @@ import {
   Scan,
   Monitor,
 } from "lucide-vue-next";
-import ClockText from "./ClockText.vue";
 import { readDraft, writeDraft } from "./drafts";
 import { Search, GripVertical, AlertCircle } from "lucide-vue-next";
 import JSZip from "jszip";
@@ -188,6 +188,17 @@ import {
   type Layer,
   type Project,
 } from "./project";
+import {
+  canSignal,
+  defaultSignalForKind,
+  demoSignal,
+  filterSignals,
+  formatSignal,
+  signalById,
+  signalTemplateError,
+  signalTemplateHint,
+  type SignalId,
+} from "./signals";
 const icons = {
   image: Picture,
   arc: Gauge,
@@ -211,6 +222,66 @@ function initial() {
 const p = ref<Project>(initial()),
   sel = ref(Math.max(0, p.value.layers.length - 2)),
   a = computed(() => p.value.layers[sel.value]);
+const signalSearch = ref(""),
+  signalHelp = ref(false),
+  signalTick = ref(Date.now());
+const availableSignals = computed(() =>
+  a.value && canSignal(a.value.kind)
+    ? filterSignals(a.value.kind, signalSearch.value)
+    : [],
+);
+const signalError = computed(() => {
+  const l = a.value;
+  return l?.signal && (l.kind === "label" || l.kind === "button")
+    ? signalTemplateError(l.signal, l.kind, l.text)
+    : "";
+});
+const signalTimer = window.setInterval(() => (signalTick.value = Date.now()), 1000);
+onUnmounted(() => clearInterval(signalTimer));
+watch(sel, () => {
+  signalSearch.value = "";
+  signalHelp.value = false;
+});
+function toggleSignal(event: Event) {
+  const l = a.value;
+  if (!l || l.locked) return;
+  remember();
+  if ((event.target as HTMLInputElement).checked) {
+    const id = defaultSignalForKind(l.kind);
+    l.signal = id;
+    if (l.kind === "label" || l.kind === "button")
+      l.text = signalById(id)!.template;
+  } else {
+    delete l.signal;
+  }
+}
+function chooseSignal(id: SignalId) {
+  const l = a.value;
+  if (!l || l.locked || l.signal === id) return;
+  remember();
+  l.signal = id;
+  if (l.kind === "label" || l.kind === "button")
+    l.text = signalById(id)!.template;
+}
+function clearSignalSearch() {
+  signalSearch.value = "";
+}
+function previewText(l: Layer) {
+  if (!l.signal || (l.kind !== "label" && l.kind !== "button")) return l.text;
+  const now = new Date(signalTick.value);
+  const value =
+    l.signal === "clock"
+      ? -1
+      : demoSignal(l.signal, Math.floor(now.getTime() / 1000));
+  return formatSignal(l.signal, l.text, value, now);
+}
+function previewAmount(l: Layer) {
+  if (!l.signal) return l.value;
+  const signal = signalById(l.signal);
+  return signal?.percent
+    ? demoSignal(signal.id, Math.floor(signalTick.value / 1000))
+    : l.value;
+}
 const search = ref(""),
   renaming = ref(-1),
   renameText = ref(""),
@@ -2065,29 +2136,25 @@ async function connect(com = "", ip = "") {
                   <template v-else>
                     <circle
                       v-for="part in [0, 1]"
-                      v-show="!part || l.value"
+                      v-show="!part || previewAmount(l)"
                       :cx="l.w / 2"
                       :cy="l.h / 2"
                       :r="Math.max(0, (Math.min(l.w, l.h) - l.radius) / 2)"
                       pathLength="360"
                       :transform="'rotate(135 ' + l.w / 2 + ' ' + l.h / 2 + ')'"
                       :stroke="part ? l.color : l.bg"
-                      :stroke-dasharray="(part ? l.value * 2.7 : 270) + ' 360'"
+                      :stroke-dasharray="(part ? previewAmount(l) * 2.7 : 270) + ' 360'"
                     />
                   </template>
                 </svg>
-                <ClockText
-                  v-if="l.kind === 'label' && /%[HMSYmd]/.test(l.text)"
-                  :text="l.text"
-                />
-                <span v-else-if="l.kind === 'label' || l.kind === 'button'">{{
-                  l.text
+                <span v-if="l.kind === 'label' || l.kind === 'button'">{{
+                  previewText(l)
                 }}</span>
                 <div
                   v-if="l.kind === 'bar'"
                   :style="{
                     background: l.color,
-                    width: l.value + '%',
+                    width: previewAmount(l) + '%',
                     height: '100%',
                     marginRight: 'auto',
                     borderRadius: 'inherit',
@@ -2278,11 +2345,126 @@ async function connect(com = "", ip = "") {
                 /></label>
               </div>
             </section>
+            <section v-if="canSignal(a.kind)" class="signalPanel">
+              <h3>
+                <span><Activity />信号</span>
+                <button
+                  type="button"
+                  class="signalHelpToggle"
+                  :aria-expanded="signalHelp"
+                  title="什么是实时信号？"
+                  @click="signalHelp = !signalHelp"
+                >
+                  <CircleHelp />{{ signalHelp ? "收起帮助" : "使用帮助" }}
+                </button>
+              </h3>
+              <label class="signalSwitch" :class="{ checked: a.signal }">
+                <input
+                  type="checkbox"
+                  :checked="!!a.signal"
+                  :disabled="a.locked"
+                  @change="toggleSignal"
+                />
+                <span>
+                  <strong>使用实时信号</strong>
+                  <small>由设备读数或时钟自动更新，无需手动填写数值</small>
+                </span>
+              </label>
+              <div v-if="signalHelp" class="signalHelp" role="note">
+                <strong>信号是设备提供的实时数据</strong>
+                <p>
+                  勾选后选择一种信号。进度条和圆弧会自动填充；文字与按钮可用
+                  <code>{value}</code> 插入百分比、<code>{name}</code>
+                  插入信号名。时间使用 <code>%H:%M:%S</code> 等格式。
+                </p>
+                <p>
+                  信号由固件读取并显示，每秒刷新一次。画布中的数值是示意预览，实机显示以设备当前状态为准。
+                </p>
+              </div>
+              <template v-if="a.signal">
+                <div class="signalSearch">
+                  <Search />
+                  <input
+                    v-model="signalSearch"
+                    type="search"
+                    placeholder="搜索名称、用途或关键词"
+                    aria-label="搜索信号"
+                    autocomplete="off"
+                  />
+                  <button
+                    v-if="signalSearch"
+                    type="button"
+                    title="清除搜索"
+                    aria-label="清除信号搜索"
+                    @click="clearSignalSearch"
+                  >
+                    <X />
+                  </button>
+                </div>
+                <div
+                  class="signalOptions"
+                  role="radiogroup"
+                  aria-label="选择实时信号"
+                >
+                  <label
+                    v-for="signal in availableSignals"
+                    :key="signal.id"
+                    class="signalOption"
+                    :class="{ selected: a.signal === signal.id }"
+                  >
+                    <input
+                      type="radio"
+                      name="layer-signal"
+                      :value="signal.id"
+                      :checked="a.signal === signal.id"
+                      @change="chooseSignal(signal.id)"
+                    />
+                    <span>
+                      <strong>
+                        {{ signal.name }}
+                        <small>{{ signal.group }}</small>
+                      </strong>
+                      <em>{{ signal.description }}</em>
+                    </span>
+                  </label>
+                </div>
+                <p v-if="!availableSignals.length" class="signalEmpty">
+                  没有匹配的信号。
+                  <button type="button" @click="clearSignalSearch">清除搜索</button>
+                </p>
+                <p v-else-if="signalSearch" class="signalCount">
+                  找到 {{ availableSignals.length }} 项信号
+                </p>
+              </template>
+            </section>
             <section>
               <h3>外观</h3>
               <template v-if="a.kind === 'label' || a.kind === 'button'">
-                <input v-model="a.text" maxlength="80" @focus="remember" />
-                <p v-if="a.kind === 'label'">时钟格式 %H:%M:%S</p>
+                <label v-if="a.signal" class="signalTemplate">
+                  {{ a.signal === "clock" ? "时间格式" : "文字模板" }}
+                  <input
+                    v-model="a.text"
+                    maxlength="80"
+                    :aria-invalid="!!signalError"
+                    @focus="remember"
+                  />
+                </label>
+                <input
+                  v-else
+                  v-model="a.text"
+                  aria-label="显示文字"
+                  maxlength="80"
+                  @focus="remember"
+                />
+                <p v-if="signalError" class="signalError" role="alert">
+                  <AlertCircle />{{ signalError }}
+                </p>
+                <p v-else-if="a.signal" class="signalHint">
+                  {{ signalTemplateHint(a.signal) }}
+                </p>
+                <p v-else-if="a.kind === 'label'">
+                  显示固定文字，不随时间变化。
+                </p>
                 <label
                   >字号<select v-model="a.font" @focus="remember">
                     <option v-for="f in fonts" :value="f">{{ f }}</option>
@@ -2316,12 +2498,19 @@ async function connect(com = "", ip = "") {
                 ><input v-model="a.text" maxlength="80" @focus="remember" />
                 <p>相对坐标，例如 2,2;30,20</p></template
               >
-              <label v-if="a.kind === 'bar' || a.kind === 'arc'"
+              <label
+                v-if="(a.kind === 'bar' || a.kind === 'arc') && !a.signal"
                 >进度<input
                   type="number"
                   :value="a.value"
                   @change="adjust('value', $event)"
               /></label>
+              <p
+                v-if="(a.kind === 'bar' || a.kind === 'arc') && a.signal"
+                class="signalHint"
+              >
+                {{ signalTemplateHint(a.signal) }}
+              </p>
               <label v-if="!['label', 'image'].includes(a.kind)"
                 >{{ ["arc", "line"].includes(a.kind) ? "线宽" : "圆角"
                 }}<input
@@ -2668,7 +2857,7 @@ async function connect(com = "", ip = "") {
           <p v-if="!cardInfo.error">
             包含 config.txt 与 ui/web{{ id }}.txt。显示指令 su:{{
               id
-            }}，时钟刷新 ef:1,rtc。
+            }}。在控件属性中勾选「信号」可显示设备时间、CPU、内存或 Flash 等实时指标。
           </p>
           <button
             class="primary"

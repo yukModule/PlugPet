@@ -360,8 +360,9 @@ touchLD=[sa:1,6,70,x,2,,,b],[ul:all]
 
 `release/sdcard/ui/*.txt` 用 `key=value` 描述整屏 240×240 界面，支持
 `[rect]` `[label]` `[image]` `[bar]` `[arc]` `[line]` `[button]`，
-颜色、透明度、圆角、字体（Montserrat 14–32）、对齐、长文本模式、RTC
-时间等。上电和 `sr` 不会创建这些界面，只有 `su:X` 时才按需加载，
+颜色、透明度、圆角、字体（Montserrat 14–32）、对齐、长文本模式和实时
+信号等。文字、按钮可显示日期时间或设备指标，进度条和圆弧可自动显示 CPU、
+RAM、PSRAM、Flash 或 Wi-Fi 百分比；信号字段为 `signal=clock|cpu|ram|psram|flash|wifi`。上电和 `sr` 不会创建这些界面，只有 `su:X` 时才按需加载，
 `ul:ui,X` 可完全卸载。
 
 ### 资源流水线

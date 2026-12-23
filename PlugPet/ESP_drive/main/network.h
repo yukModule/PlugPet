@@ -3,6 +3,7 @@
 void network_start(void);
 void network_command(const char *line);
 bool network_time_valid(void);
+int network_wifi_rssi(void);
 void network_health(bool healthy);
 
 #include <stddef.h>

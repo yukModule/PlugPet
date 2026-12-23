@@ -1235,3 +1235,220 @@ button:active:not(:disabled) {filter:brightness(.93)}
 @media (prefers-reduced-motion:no-preference){
  button {transition:background-color .13s,color .13s,border-color .13s}
 }
+
+/* 实时信号：属性面板中的选择、搜索和内联帮助 */
+.signalPanel h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.signalPanel h3 > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.signalPanel h3 > span svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+.signalHelpToggle {
+  padding: 3px 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  background: transparent;
+}
+.signalHelpToggle:hover {
+  background: var(--wash);
+}
+.signalHelpToggle svg {
+  width: 13px;
+  height: 13px;
+}
+.signalSwitch,
+.signalOption {
+  white-space: normal;
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: var(--pane, #fff);
+}
+.signalSwitch {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 8px 0;
+  padding: 9px 10px;
+  border-radius: 8px;
+}
+.signalSwitch.checked {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--wash, #eef8fb);
+}
+.signalSwitch input,
+.signalOption input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 1px 0 0;
+  padding: 0;
+}
+.signalSwitch > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.signalSwitch strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, inherit);
+}
+.signalSwitch small {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--quiet, #667c86);
+}
+.signalHelp {
+  margin: 6px 0 9px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--wash, #eef8fb);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: normal;
+}
+.signalHelp p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.signalHelp code {
+  padding: 1px 3px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+}
+.signalSearch {
+  position: relative;
+  margin: 8px 0;
+}
+.signalSearch > svg {
+  position: absolute;
+  top: 10px;
+  left: 9px;
+  width: 14px;
+  height: 14px;
+  color: var(--quiet, #667c86);
+  pointer-events: none;
+}
+.signalSearch input {
+  width: 100%;
+  height: 34px;
+  padding: 6px 31px 6px 29px;
+  font-size: 12px;
+  background: var(--pane, #f2f7f9);
+  border: 1px solid var(--line);
+}
+.signalSearch button {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 5px;
+  color: var(--quiet, #667c86);
+  background: transparent;
+}
+.signalSearch button svg {
+  width: 13px;
+  height: 13px;
+}
+.signalOptions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 6px 0;
+}
+.signalOption {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 7px;
+}
+.signalOption:hover {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+.signalOption.selected {
+  border-color: var(--accent);
+  background: var(--wash, #eef8fb);
+}
+.signalOption > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.signalOption strong {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink, inherit);
+}
+.signalOption strong small {
+  flex: none;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--accent);
+}
+.signalOption em {
+  font-size: 11px;
+  font-style: normal;
+  line-height: 1.45;
+  color: var(--quiet, #667c86);
+}
+.signalHint {
+  margin: 4px 0 8px !important;
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+  white-space: normal;
+}
+.signalTemplate {
+  white-space: normal;
+}
+.signalError {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 5px 0 8px !important;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: #a5412e;
+  background: #fff1ed;
+  font-size: 12px !important;
+  line-height: 1.5 !important;
+}
+.signalError svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+.signalEmpty,
+.signalCount {
+  margin: 4px 0 !important;
+  font-size: 12px !important;
+}
+.signalEmpty button {
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--accent);
+}
+.dark .signalError {
+  color: #ffb29f;
+  background: #3b2320;
+}

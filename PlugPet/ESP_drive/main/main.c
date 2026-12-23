@@ -21,7 +21,7 @@
  *   cfg:begin / cfg:data / cfg:end  校验并替换 TF 卡上的 config.txt
  *   su:<idx>[,<lv>]  显示描述型 UI；lv 0=动图下面（默认），1=动图上面
  *              （省略 lv 时用 [ui:idx] 的 lv=；界面之间互斥显示）
- *   ef:<0|1>,rtc  开关 RTC 时间刷新（rtc=1 的 label 每秒更新）
+ *   ef:<0|1>,rtc  开关时钟和信号刷新（兼容旧 rtc=1 的 label）
  *   cn:rtc,<年>,<月>,<日>,<时>,<分>[,<秒>]  设置内部 RTC 时间
  *   sr         重新读取 config.txt
  *
@@ -29,7 +29,8 @@
  *   sdcard/ui/<name>.txt 用 [ui]/[rect]/[label]/[image]/[bar]/[arc]/[line]/[button]
  *   段描述控件，格式见 sdcard/ui/clock.txt 顶部注释；由 sys_render 解析并创建。
  *   上电/sr 不创建描述型界面：su:X（或显式 pl:ui / [always]）时才加载，
- *   ul:ui / ul:all 完全删除控件并释放图片缓冲。rtc=1 的 label 用 strftime。
+ *   ul:ui / ul:all 完全删除控件并释放图片缓冲。signal= 可显示时钟和设备
+ *   指标；旧 rtc=1 的 label 按 signal=clock 解析，text 用 strftime。
  *
  * LVGL 文件系统：lv_fs_posix_init() 把 S: 映射到 /sdcard/fonts
  *   （访问写 "S:/xxx"；字体策略：不编译中文字库，个别字形用 sdcard/img 图片）。
@@ -97,6 +98,7 @@
 #include "diskio_sdmmc.h"
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -109,12 +111,14 @@
 
 #include "esp_check.h"
 #include "esp_heap_caps.h"
+#include "esp_image_format.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_commands.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_st7789.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_attr.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
@@ -242,7 +246,7 @@ static void touch_set_thresholds(const touch_threshold_t thresholds[EVT_BTN_COUN
 #define SYS_UI_MAX_PARTS      24     /* 单个 UI 最多控件数 */
 #define SYS_UI_MAX_POINTS     12     /* [line] 最多点数 */
 #define SYS_UI_FMT_MAX        96     /* 时间格式串长度（与 text= 上限一致） */
-#define SYS_RTC_LABELS        32     /* 全系统 RTC 文本控件上限 */
+#define SYS_SIGNAL_WIDGETS    (SYS_UI_MAX_PARTS * SYS_MAX_UIS) /* 覆盖全部界面 */
 
 #define SYS_ML_MAX            32     /* ml: 动态 LVGL 组件槽位数 */
 #define SYS_ML_CMD_MAX        384    /* ml: 原始指令最大长度（含括号参数） */
@@ -330,7 +334,7 @@ typedef struct {
     ui_binding_t binding;
     ui_part_kind_t kind;
     lv_obj_t *obj;              /* 控件本身（image 的像素缓冲另存） */
-    bool rtc;                   /* label：按 strftime 每秒刷新 */
+    uint8_t signal;             /* 绑定设备信号；0 = 静态控件 */
     char fmt[SYS_UI_FMT_MAX];
     img_buf_t buf;              /* [image] PSRAM 像素 */
     lv_img_dsc_t dsc;
@@ -602,11 +606,23 @@ static uint8_t *s_boot_dma;
 
 static esp_timer_handle_t s_lv_tick_timer;
 
-/* RTC（ef:1,rtc + cn:rtc,...）：每秒刷新 rtc=1 的描述型文本 */
+/* 信号绑定：时钟按 strftime，设备指标按模板刷新文本或百分比控件。 */
 typedef struct {
     lv_obj_t *obj;
+    uint8_t kind;
+    uint8_t signal;
     char fmt[SYS_UI_FMT_MAX];
-} rtc_label_t;
+} ui_signal_widget_t;
+
+enum {
+    UI_SIGNAL_NONE = 0,
+    UI_SIGNAL_CLOCK,
+    UI_SIGNAL_CPU,
+    UI_SIGNAL_RAM,
+    UI_SIGNAL_PSRAM,
+    UI_SIGNAL_FLASH,
+    UI_SIGNAL_WIFI,
+};
 
 /* [event] U/D/B/O 状态：每个按键独立。
  * B 只有在“已抬起 + D 的 back 完成 + U 的 back 完成”后才执行。 */
@@ -625,9 +641,14 @@ static btn_evt_state_t s_btn_state[EVT_BTN_COUNT];
 
 static bool s_rtc_enabled = true;
 static atomic_bool render_alive;
-static int64_t s_rtc_last_sec;
-static rtc_label_t s_rtc_labels[SYS_RTC_LABELS];
-static int s_rtc_label_count;
+static int64_t s_signal_last_sec;
+static int64_t s_signal_last_us;
+static uint32_t s_signal_idle[2];
+static int s_signal_value[UI_SIGNAL_WIFI + 1];
+static bool s_signal_cpu_primed;
+static int s_signal_flash_percent;
+static ui_signal_widget_t s_signal_widgets[SYS_SIGNAL_WIDGETS];
+static int s_signal_widget_count;
 
 /* 前向声明 */
 static bool sd_mount(void);
@@ -661,9 +682,9 @@ static void anim_load_pump(uint32_t budget_ms);
 static void sd_reply(const char *msg);
 static bool ui_parse_desc_file(int idx);
 static void ui_delete_parts(ui_cfg_t *u);
-static void rtc_registry_rebuild(void);
-static void rtc_refresh_labels(bool force);
-static void rtc_tick(void);
+static void ui_signal_registry_rebuild(void);
+static void ui_signal_refresh(bool force);
+static void ui_signal_tick(void);
 static void ui_show_index(int idx, bool lv_set, int lv);
 static void ui_log_mem(const char *what);
 static void lv_fs_selftest(void);
@@ -1557,7 +1578,7 @@ typedef struct {
     lv_label_long_mode_t long_mode;
     char text[96];
     bool has_text;
-    bool rtc;
+    uint8_t signal;
     int zoom;
     int min, max, value;
     char src[SYS_DIR_MAX];
@@ -1639,6 +1660,17 @@ static int ui_section_kind(const char *name)
     return UI_SEC_NONE;
 }
 
+static int ui_signal_kind(const char *name)
+{
+    if (ascii_ieq(name, "clock") || ascii_ieq(name, "time")) return UI_SIGNAL_CLOCK;
+    if (ascii_ieq(name, "cpu")) return UI_SIGNAL_CPU;
+    if (ascii_ieq(name, "ram")) return UI_SIGNAL_RAM;
+    if (ascii_ieq(name, "psram")) return UI_SIGNAL_PSRAM;
+    if (ascii_ieq(name, "flash")) return UI_SIGNAL_FLASH;
+    if (ascii_ieq(name, "wifi")) return UI_SIGNAL_WIFI;
+    return UI_SIGNAL_NONE;
+}
+
 static void ui_section_init(ui_section_t *s, int kind)
 {
     memset(s, 0, sizeof(*s));
@@ -1715,8 +1747,10 @@ static void ui_section_set(ui_section_t *s, const char *key, const char *val)
     } else if (ascii_ieq(key, "text")) {
         snprintf(s->text, sizeof(s->text), "%s", val);
         s->has_text = true;
+    } else if (ascii_ieq(key, "signal")) {
+        s->signal = (uint8_t)ui_signal_kind(val);
     } else if (ascii_ieq(key, "rtc")) {
-        s->rtc = parse_int_or(val, 0) != 0;
+        if (parse_int_or(val, 0) != 0) s->signal = UI_SIGNAL_CLOCK;
     } else if (ascii_ieq(key, "src")) {
         snprintf(s->src, sizeof(s->src), "%s", val);
     } else if (ascii_ieq(key, "zoom")) {
@@ -1782,7 +1816,7 @@ static void ui_apply_box_style(lv_obj_t *o, const ui_section_t *s)
     }
 }
 
-/* 创建 [label]：text 可为 strftime 格式（rtc=1 时每秒刷新） */
+/* 创建 [label]：signal=clock 时 text 为 strftime 格式，其余信号由刷新器写入。 */
 static lv_obj_t *ui_make_label(lv_obj_t *parent, const ui_section_t *s,
                                ui_part_t *part)
 {
@@ -1793,7 +1827,7 @@ static lv_obj_t *ui_make_label(lv_obj_t *parent, const ui_section_t *s,
 
     const char *txt = s->has_text ? s->text : "";
     char now_buf[96];
-    if (s->rtc) {
+    if (s->signal == UI_SIGNAL_CLOCK) {
         time_t now = time(NULL);
         struct tm tmv;
         localtime_r(&now, &tmv);
@@ -1821,7 +1855,7 @@ static lv_obj_t *ui_make_label(lv_obj_t *parent, const ui_section_t *s,
     lv_obj_set_pos(o, x, y);
 
     part->kind = UI_PART_LABEL;
-    part->rtc = s->rtc;
+    part->signal = s->signal;
     snprintf(part->fmt, sizeof(part->fmt), "%s", s->has_text ? s->text : "");
     return o;
 }
@@ -1965,7 +1999,8 @@ static void ui_section_finalize(ui_cfg_t *u, const ui_section_t *s, lv_obj_t *pa
         lv_obj_set_size(o, (lv_coord_t)(w > 0 ? w : 80),
                         (lv_coord_t)(h > 0 ? h : 36));
         lv_obj_set_pos(o, (lv_coord_t)x, (lv_coord_t)y);
-        if (s->has_text && s->text[0] != '\0') {
+        if ((s->has_text && s->text[0] != '\0') ||
+            s->signal != UI_SIGNAL_NONE) {
             lv_obj_t *lbl = lv_label_create(o);
             lv_obj_set_style_text_font(lbl, ui_font_pick(s->font), 0);
             lv_obj_set_style_text_color(
@@ -1990,6 +2025,8 @@ static void ui_section_finalize(ui_cfg_t *u, const ui_section_t *s, lv_obj_t *pa
         lv_obj_set_style_opa(o, (lv_opa_t)s->opa, 0);
     }
     part->obj = o;
+    part->signal = s->signal;
+    snprintf(part->fmt, sizeof(part->fmt), "%s", s->has_text ? s->text : "");
     part->binding = s->binding;
     u->part_count++;
 }
@@ -2584,10 +2621,131 @@ static void ml_tick(void)
     }
 }
 
-/* 重新收集所有 rtc=1 的 label（对象删除后必须重建，避免悬空指针） */
-static void rtc_registry_rebuild(void)
+static const char *ui_signal_name(uint8_t signal)
 {
-    s_rtc_label_count = 0;
+    switch (signal) {
+    case UI_SIGNAL_CPU: return "CPU";
+    case UI_SIGNAL_RAM: return "RAM";
+    case UI_SIGNAL_PSRAM: return "PSRAM";
+    case UI_SIGNAL_FLASH: return "Flash";
+    case UI_SIGNAL_WIFI: return "Wi-Fi";
+    default: return "";
+    }
+}
+
+static int ui_signal_usage(size_t total, size_t free_bytes)
+{
+    if (total == 0 || free_bytes >= total) {
+        return 0;
+    }
+    return (int)(((uint64_t)(total - free_bytes) * 100 + total / 2) / total);
+}
+
+/* 一次采样覆盖双核：空闲任务的运行时间相对经过时间越多，CPU 越空闲。 */
+static void ui_signal_sample_metrics(void)
+{
+    int64_t now_us = esp_timer_get_time();
+    uint32_t idle0 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(0);
+    uint32_t idle1 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(1);
+    if (!s_signal_cpu_primed) {
+        s_signal_cpu_primed = true;
+        s_signal_idle[0] = idle0;
+        s_signal_idle[1] = idle1;
+        s_signal_last_us = now_us;
+        s_signal_value[UI_SIGNAL_CPU] = 0;
+    } else if (now_us - s_signal_last_us >= 1000000) {
+        uint64_t elapsed_us = (uint64_t)(now_us - s_signal_last_us);
+        uint64_t idle_us = (uint64_t)(uint32_t)(idle0 - s_signal_idle[0]) +
+                           (uint64_t)(uint32_t)(idle1 - s_signal_idle[1]);
+        uint64_t total_us = elapsed_us * 2;
+        uint64_t busy_us = total_us > idle_us ? total_us - idle_us : 0;
+        if (busy_us > total_us) busy_us = total_us;
+        s_signal_value[UI_SIGNAL_CPU] =
+            total_us ? (int)((busy_us * 100 + total_us / 2) / total_us) : 0;
+        s_signal_idle[0] = idle0;
+        s_signal_idle[1] = idle1;
+        s_signal_last_us = now_us;
+    }
+
+    size_t ram_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t ram_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_signal_value[UI_SIGNAL_RAM] = ui_signal_usage(ram_total, ram_free);
+    s_signal_value[UI_SIGNAL_PSRAM] = ui_signal_usage(psram_total, psram_free);
+
+    static bool flash_ready;
+    if (!flash_ready) {
+        flash_ready = true;
+        const esp_partition_t *part = esp_ota_get_running_partition();
+        if (part != NULL && part->size > 0) {
+            esp_partition_pos_t pos = {
+                .offset = (uint32_t)part->address,
+                .size = (uint32_t)part->size,
+            };
+            esp_image_metadata_t meta = {0};
+            if (esp_image_get_metadata(&pos, &meta) == ESP_OK && meta.image_len > 0) {
+                s_signal_flash_percent =
+                    (int)(((uint64_t)meta.image_len * 100 + part->size / 2) / part->size);
+                if (s_signal_flash_percent > 100) s_signal_flash_percent = 100;
+            }
+        }
+    }
+    s_signal_value[UI_SIGNAL_FLASH] = s_signal_flash_percent;
+
+    int rssi = network_wifi_rssi();
+    int wifi = rssi <= -100 ? 0 : rssi >= -50 ? 100 : (rssi + 100) * 2;
+    s_signal_value[UI_SIGNAL_WIFI] = wifi;
+}
+
+static void ui_signal_format_text(const ui_signal_widget_t *w, char *out,
+                                  size_t cap, const struct tm *tmv)
+{
+    if (cap == 0) {
+        return;
+    }
+    if (w->signal == UI_SIGNAL_CLOCK) {
+        if (tmv->tm_year < 120) {
+            snprintf(out, cap, "--:--");
+        } else if (strftime(out, cap, w->fmt, tmv) <= 0) {
+            out[0] = '\0';
+        }
+        return;
+    }
+
+    const char *fmt = w->fmt[0] != '\0' ? w->fmt : "{name} {value}%";
+    const char *name = ui_signal_name(w->signal);
+    char number[16];
+    snprintf(number, sizeof(number), "%d", s_signal_value[w->signal]);
+    size_t used = 0;
+    const char *p = fmt;
+    while (*p != '\0' && used + 1 < cap) {
+        const char *insert = NULL;
+        size_t skip = 0;
+        if (strncmp(p, "{value}", 7) == 0) {
+            insert = number;
+            skip = 7;
+        } else if (strncmp(p, "{name}", 6) == 0) {
+            insert = name;
+            skip = 6;
+        }
+        if (insert != NULL) {
+            size_t len = strlen(insert);
+            if (len > cap - 1 - used) len = cap - 1 - used;
+            memcpy(out + used, insert, len);
+            used += len;
+            p += skip;
+        } else {
+            out[used++] = *p++;
+        }
+    }
+    out[used] = '\0';
+}
+
+/* 重新收集信号控件；对象删除后重建，避免留下悬空指针。 */
+static void ui_signal_registry_rebuild(void)
+{
+    s_signal_widget_count = 0;
     for (int i = 0; i < SYS_MAX_UIS; i++) {
         ui_cfg_t *u = &s_cfg.uis[i];
         if (!u->valid || !u->from_file) {
@@ -2595,51 +2753,89 @@ static void rtc_registry_rebuild(void)
         }
         for (int p = 0; p < u->part_count; p++) {
             ui_part_t *part = &u->parts[p];
-            if (part->kind != UI_PART_LABEL || !part->rtc || part->obj == NULL) {
+            if (part->signal == UI_SIGNAL_NONE || part->obj == NULL) {
                 continue;
             }
-            if (s_rtc_label_count >= SYS_RTC_LABELS) {
-                ESP_LOGW(TAG, "RTC labels > %d, extra ignored", SYS_RTC_LABELS);
+            lv_obj_t *target = NULL;
+            if (part->kind == UI_PART_LABEL) {
+                target = part->obj;
+            } else if (part->kind == UI_PART_BUTTON) {
+                target = lv_obj_get_child(part->obj, 0);
+            } else if (part->kind == UI_PART_BAR || part->kind == UI_PART_ARC) {
+                target = part->obj;
+            } else {
+                continue;
+            }
+            if (target == NULL || part->signal > UI_SIGNAL_WIFI) {
+                continue;
+            }
+            if (s_signal_widget_count >= SYS_SIGNAL_WIDGETS) {
+                ESP_LOGW(TAG, "signal widgets > %d, extra ignored", SYS_SIGNAL_WIDGETS);
                 return;
             }
-            s_rtc_labels[s_rtc_label_count].obj = part->obj;
-            snprintf(s_rtc_labels[s_rtc_label_count].fmt, SYS_UI_FMT_MAX, "%s",
-                     part->fmt);
-            s_rtc_label_count++;
+            ui_signal_widget_t *w = &s_signal_widgets[s_signal_widget_count++];
+            w->obj = target;
+            w->kind = (uint8_t)part->kind;
+            w->signal = part->signal;
+            snprintf(w->fmt, sizeof(w->fmt), "%s", part->fmt);
         }
     }
+    if (s_signal_widget_count == 0) {
+        s_signal_cpu_primed = false;
+    } else if (!s_signal_cpu_primed) {
+        ui_signal_sample_metrics();
+    }
+    ui_signal_refresh(false);
 }
 
-static void rtc_refresh_labels(bool force)
+static void ui_signal_refresh(bool force)
 {
-    if ((!s_rtc_enabled && !force) || s_rtc_label_count == 0) {
+    if (s_signal_widget_count == 0) {
         return;
     }
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
-    for (int i = 0; i < s_rtc_label_count; i++) {
-        char buf[96];
-        if (tmv.tm_year < 120) {
-            lv_label_set_text(s_rtc_labels[i].obj, "--:--");
-        } else if (strftime(buf, sizeof(buf), s_rtc_labels[i].fmt, &tmv) > 0) {
-            lv_label_set_text(s_rtc_labels[i].obj, buf);
+    for (int i = 0; i < s_signal_widget_count; i++) {
+        ui_signal_widget_t *w = &s_signal_widgets[i];
+        if (w->signal == UI_SIGNAL_CLOCK) {
+            if (!s_rtc_enabled && !force) {
+                continue;
+            }
+        }
+        if (w->kind == UI_PART_LABEL || w->kind == UI_PART_BUTTON) {
+            char buf[96];
+            ui_signal_format_text(w, buf, sizeof(buf), &tmv);
+            lv_label_set_text(w->obj, buf);
+        } else if (w->kind == UI_PART_BAR) {
+            lv_bar_set_value(w->obj, s_signal_value[w->signal], LV_ANIM_OFF);
+        } else if (w->kind == UI_PART_ARC) {
+            lv_arc_set_value(w->obj, s_signal_value[w->signal]);
         }
     }
 }
 
-/* 渲染任务每轮调用：跨秒时刷新时间文本 */
-static void rtc_tick(void)
+/* 渲染任务每轮调用：时钟跨秒刷新，设备指标每秒采样。 */
+static void ui_signal_tick(void)
 {
-    if (!s_rtc_enabled || s_rtc_label_count == 0) {
+    if (s_signal_widget_count == 0) {
         return;
     }
-    int64_t now = (int64_t)time(NULL);
-    if (now == s_rtc_last_sec) {
+    int64_t now_sec = (int64_t)time(NULL);
+    int64_t now_us = esp_timer_get_time();
+    bool clock_due = s_rtc_enabled && now_sec != s_signal_last_sec;
+    bool metrics_due = !s_signal_cpu_primed ||
+                       now_us - s_signal_last_us >= 1000000;
+    if (!clock_due && !metrics_due) {
         return;
     }
-    s_rtc_last_sec = now;
-    rtc_refresh_labels(false);
+    if (clock_due) {
+        s_signal_last_sec = now_sec;
+    }
+    if (metrics_due) {
+        ui_signal_sample_metrics();
+    }
+    ui_signal_refresh(false);
 }
 
 static void ui_show_index(int idx, bool lv_set, int lv)
@@ -2682,9 +2878,7 @@ static void ui_show_index(int idx, bool lv_set, int lv)
         lv_obj_move_to_index(u->obj, target);
     }
 
-    if (s_rtc_enabled) {
-        rtc_refresh_labels(true);
-    }
+    ui_signal_refresh(s_rtc_enabled);
     /* LVGL 刷新定时器可能还没到期：强制整屏渲染，保证 su 立即上屏 */
     ui_refresh();
     lv_obj_invalidate(lv_scr_act());
@@ -2744,7 +2938,7 @@ static void ui_delete_dynamic(void)
     for (int i = 0; i < SYS_MAX_UIS; i++) {
         ui_delete_parts(&s_cfg.uis[i]);
     }
-    rtc_registry_rebuild();
+    ui_signal_registry_rebuild();
 }
 
 /* 加载并创建单个 [img:X]（pl:img 也用它重建被 ul 卸载的图片） */
@@ -2810,7 +3004,7 @@ static bool ui_build_one(int i)
     }
     if (u->dir[0] != '\0') {
         bool ok = ui_parse_desc_file(i);
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         return ok;
     }
 
@@ -5210,7 +5404,7 @@ static void cmd_unload(const sys_cmd_t *cmd)
             ui_delete_parts(u);
             released++;
         }
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         ESP_LOGI(TAG, "ul:n,%s,%d: released %d resource(s), kept %s,%d",
                  res_class_name(cmd->res_cls), keep, released,
                  res_class_name(cmd->res_cls), keep);
@@ -5263,7 +5457,7 @@ static void cmd_unload(const sys_cmd_t *cmd)
             }
             ui_delete_parts(u);
         }
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         /* ml 动态组件也属于“已加载资源”：ul:all 一并删除 */
         int ml_cleared = 0;
         for (int i = 0; i < SYS_ML_MAX; i++) {
@@ -5337,7 +5531,7 @@ static void cmd_unload(const sys_cmd_t *cmd)
             return;
         }
         ui_delete_parts(u);
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         ESP_LOGI(TAG, "ul:ui,%d: released", n);
         break;
     }
@@ -6173,10 +6367,10 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
 
     case SYS_CMD_EF:
         s_rtc_enabled = cmd->ef_on;
-        s_rtc_last_sec = -1;
+        s_signal_last_sec = -1;
         ESP_LOGI(TAG, "RTC clock %s", s_rtc_enabled ? "enabled" : "disabled");
         if (s_rtc_enabled) {
-            rtc_refresh_labels(true);
+            ui_signal_refresh(true);
         }
         break;
 
@@ -6203,14 +6397,14 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
             ESP_LOGE(TAG, "cn:rtc: settimeofday failed: %s", strerror(errno));
             break;
         }
-        s_rtc_last_sec = -1;
+        s_signal_last_sec = -1;
         ESP_LOGI(TAG, "RTC set: %04d-%02d-%02d %02d:%02d:%02d",
                  cmd->rtc[0], cmd->rtc[1], cmd->rtc[2],
                  cmd->rtc[3], cmd->rtc[4], cmd->rtc[5]);
         if (!s_rtc_enabled) {
             ESP_LOGW(TAG, "RTC not enabled yet (send ef:1,rtc)");
         } else {
-            rtc_refresh_labels(true);
+            ui_signal_refresh(true);
         }
         break;
     }
@@ -6283,9 +6477,9 @@ static void render_task(void *arg)
             continue;
         }
 
-        /* RTC 时间文本（rtc=1 的 label）跨秒刷新 */
+        /* 时钟信号跨秒刷新，设备指标信号每秒采样。 */
         render_alive = true;
-        rtc_tick();
+        ui_signal_tick();
 
         if (!s_cfg.loaded) {
             TickType_t now = xTaskGetTickCount();
