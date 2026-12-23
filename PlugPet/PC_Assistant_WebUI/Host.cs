@@ -238,8 +238,14 @@ class Host {
     }
     static readonly string htmlPath=Path.Combine(root,"PC_Assistant.html");
     static System.Threading.Tasks.Task<byte[]> download;
+    static bool downloadOnly;
+    static string downloadTag, stagingTag, stagingVersion;
+    static byte[] stagingPage;
     static string requested;
     static DateTime deadline;
+    static bool SafeToReplace() {
+        return lease==null && flashState!="running" && !BackgroundCast.Running;
+    }
     static byte[] Fetch(string url,int limit) {
         var req=(HttpWebRequest)WebRequest.Create(url);
         req.UserAgent="PlugPet-WebUI";
@@ -273,7 +279,8 @@ class Host {
             if((string)asset["name"]=="manifest.json" && (string)asset["digest"]=="sha256:"+Digest(manifest)) verified=true;
         Require(verified,"发布清单校验失败");
         var info=(Map)parser.DeserializeObject(utf.GetString(manifest));
-        Require((string)info["version"]==tag.Substring(tag.Length-6) && (int)info["hostApi"]==1,"请下载完整包升级服务");
+        int hostApi=(int)info["hostApi"];
+        Require((string)info["version"]==tag.Substring(tag.Length-6) && hostApi>=1 && hostApi<=2,"请下载完整包升级服务");
         byte[] html=Fetch(url+"PC_Assistant.html",8388608);
         Require(Digest(html)==(string)info["htmlSha256"] && utf.GetString(html).Contains("name=\"plugpet-version\" content=\""+info["version"]+"\""),"页面校验失败");
         return html;
@@ -288,35 +295,7 @@ class Host {
         catch(IOException e) { Console.Error.WriteLine(e.Message); deadline=DateTime.UtcNow.AddSeconds(30); }
         catch(UnauthorizedAccessException e) { Console.Error.WriteLine(e.Message); deadline=DateTime.UtcNow.AddSeconds(30); }
     }
-    static object UpdatePage(Map b) {
-        string action=(string)b["action"];
-        if(action=="ready") {
-            if(requested==(string)b["version"]) requested=null;
-            return new {backup=File.Exists(htmlPath+".bak")};
-        }
-        Require(lease==null && flashState!="running" && !BackgroundCast.Running,"请先断开串口，停止投屏并等待烧录完成");
-        if(action=="rollback") {
-            Require((download==null || download.IsCompleted) && File.Exists(htmlPath+".bak"),"没有可恢复的备份");
-            download=null;
-            RestorePage();
-            return new {done=true};
-        }
-        if(action=="start") {
-            Require(requested==null && (download==null || download.IsCompleted),"正在更新");
-            string tag=(string)b["tag"];
-            Require(System.Text.RegularExpressions.Regex.IsMatch(tag,@"^firmware-(main|pre)-[0-9]{6}\z"),"无效发布编号");
-            ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
-            download=System.Threading.Tasks.Task.Factory.StartNew(()=>PublishedPage(tag));
-            return new {done=false};
-        }
-        Require(action=="poll" && download!=null,"更新任务已结束");
-        if(!download.IsCompleted) return new {done=false};
-        var job=download;
-        download=null;
-        if(job.IsFaulted) throw job.Exception.GetBaseException();
-        var page=job.Result;
-        string version=System.Text.RegularExpressions.Regex.Match(utf.GetString(page),"name=\"plugpet-version\" content=\"([0-9]{6})\"").Groups[1].Value;
-        Require(version==(string)b["version"],"更新版本已变化");
+    static void InstallPage(byte[] page,string version) {
         string temp=htmlPath+"."+Guid.NewGuid().ToString("N");
         try {
             File.WriteAllBytes(temp,page);
@@ -324,6 +303,77 @@ class Host {
         } finally {File.Delete(temp);}
         requested=version;
         deadline=DateTime.UtcNow.AddSeconds(45);
+        stagingPage=null;
+        stagingTag=null;
+        stagingVersion=null;
+    }
+    static object PageState() {
+        return new {backup=File.Exists(htmlPath+".bak"),staged=stagingVersion??"",
+            tag=stagingTag??"",busy=(download!=null&&!download.IsCompleted)||requested!=null,
+            canApply=SafeToReplace()};
+    }
+    static object UpdatePage(Map b) {
+        string action=(string)b["action"];
+        if(action=="ready") {
+            if(requested==(string)b["version"]) requested=null;
+            return PageState();
+        }
+        if(action=="status") return PageState();
+        Require(SafeToReplace(),"请先断开串口，停止投屏并等待烧录完成");
+        if(action=="rollback") {
+            Require((download==null || download.IsCompleted) && File.Exists(htmlPath+".bak"),"没有可恢复的备份");
+            download=null;
+            stagingPage=null;
+            stagingTag=null;
+            stagingVersion=null;
+            RestorePage();
+            return new {done=true};
+        }
+        if(action=="discard") {
+            Require(download==null || download.IsCompleted,"正在更新");
+            stagingPage=null;
+            stagingTag=null;
+            stagingVersion=null;
+            return new {done=true};
+        }
+        if(action=="apply") {
+            Require(requested==null && (download==null || download.IsCompleted),"正在更新");
+            string version=(string)b["version"];
+            Require(stagingPage!=null && stagingVersion==version && stagingTag!=null,"没有已校验的更新");
+            InstallPage(stagingPage,version);
+            return new {done=true};
+        }
+        if(action=="start" || action=="prepare") {
+            Require(requested==null && (download==null || download.IsCompleted),"正在更新");
+            string tag=(string)b["tag"];
+            Require(System.Text.RegularExpressions.Regex.IsMatch(tag,@"^firmware-(main|pre)-[0-9]{6}\z"),"无效发布编号");
+            string version=tag.Substring(tag.Length-6);
+            if(action=="prepare" && stagingVersion==version) return new {done=true};
+            ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+            downloadOnly=action=="prepare";
+            downloadTag=tag;
+            download=System.Threading.Tasks.Task.Factory.StartNew(()=>PublishedPage(tag));
+            return new {done=false};
+        }
+        Require(action=="poll" && download!=null,"更新任务已结束");
+        if(!download.IsCompleted) return new {done=false};
+        var job=download;
+        if(!downloadOnly) Require(SafeToReplace(),"请先断开串口，停止投屏并等待烧录完成");
+        download=null;
+        bool only=downloadOnly;
+        string doneTag=downloadTag;
+        downloadTag=null;
+        if(job.IsFaulted) throw job.Exception.GetBaseException();
+        var page=job.Result;
+        string doneVersion=System.Text.RegularExpressions.Regex.Match(utf.GetString(page),"name=\"plugpet-version\" content=\"([0-9]{6})\"").Groups[1].Value;
+        Require(doneVersion==(string)b["version"],"更新版本已变化");
+        if(only) {
+            stagingPage=page;
+            stagingTag=doneTag;
+            stagingVersion=doneVersion;
+            return new {done=true,staged=true};
+        }
+        InstallPage(page,doneVersion);
         return new {done=true};
     }
     static object Api(Map b) {

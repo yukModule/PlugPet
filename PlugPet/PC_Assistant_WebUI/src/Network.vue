@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import {version as webVersion, available, channel as webChannel, working, note as updateNote, install, checkUpdate, hasBackup, releases} from "./webUpdate";
+import {version as webVersion, available, channel as webChannel, working, note as updateNote, install, checkUpdate, hasBackup, releases, autoInstall as webAutoInstall, setWebAutoInstall} from "./webUpdate";
 import Files from "./Files.vue";
-import { listReleases } from "./releases";
+import { listReleases, type Release } from "./releases";
+import { selectFirmwareRelease, tagVersion, deviceFirmwareVersion } from "./updateSelection";
+import { isIdle } from "./activity";
 import { bridge, localHost } from "./bridge";
-import { ref, computed, watch, onUnmounted } from "vue";
+import { ref, computed, watch, onUnmounted, onMounted } from "vue";
 import { Download, HardDrive, Wifi, Monitor, ArrowUp, Clock3, UploadCloud, RefreshCw, Usb } from "lucide-vue-next";
 const props = defineProps<{
   backupStatus: string;
@@ -225,7 +227,7 @@ watch(
       timer = window.setInterval(() => {
         if (!props.transferring && !scanning.value && !uploading.value) void send("status");
       }, 5000);
-    }
+    } else if (props.connected) void send("status");
   },
 );
 onUnmounted(() => {
@@ -275,14 +277,39 @@ function firmwareLabel(raw = "") {
   return raw.replace(/^ppnet-([0-9]{6})$/, "$1");
 }
 const supportsFiles = computed(() => /^ppnet-(?:3\.|[0-9]{6}$)/.test(state.value[10] || ""));
-const channel = ref("main"), downloading = ref(false), releaseNote = ref("");
+const CHANNEL_KEY = "plugpet.update.channel";
+const savedChannel = localStorage.getItem(CHANNEL_KEY);
+const channel = ref(["main", "pre", "bundle", "local"].includes(savedChannel || "") ? savedChannel! : "main");
+const downloading = ref(false), releaseNote = ref("");
+const autoFirmware = ref(localStorage.getItem("plugpet.update.firmware.auto") !== "0");
+const autoFwNote = ref("");
+let fileTag = "", fileVersion = "";
 function changeChannel() {
   file.value = undefined;
+  fileTag = "";
+  fileVersion = "";
   releaseNote.value = "";
+  try { localStorage.setItem(CHANNEL_KEY, channel.value); } catch {}
+  fwCandidateTag = "";
+  fwCandidateVersion = "";
+  autoFwAvailable.value = false;
+  fwTriedTag = "";
+  void detectFirmware();
 }
-async function fetchFirmware() {
+function chooseLocalFirmware(event: Event) {
+  file.value = (event.target as HTMLInputElement).files?.[0];
+  fileTag = file.value ? "local" : "";
+  fileVersion = "";
+  releaseNote.value = "";
+  fwTriedTag = "";
+}
+async function fetchFirmware(selected?: Release) {
+  if (downloading.value || uploading.value) return;
   downloading.value = true;
   file.value = undefined;
+  fileTag = "";
+  fileVersion = "";
+  fwTriedTag = "";
   releaseNote.value = "正在查询 GitHub Releases…";
   try {
     if (!crypto.subtle) throw Error("请通过本机 127.0.0.1 打开 WebUI");
@@ -298,16 +325,14 @@ async function fetchFirmware() {
       const id = new TextDecoder().decode(data.slice(48,80)).split("\0")[0];
       if (!id.startsWith("ppnet-")) throw Error("随包固件格式无效");
       file.value = new File([data],id+".bin");
+      fileTag = "bundle";
+      fileVersion = deviceFirmwareVersion(id);
       releaseNote.value = "随包固件 " + id + " · SHA-256 已验证，未查询线上版本";
       return;
     }
-    const releases = await listReleases();
-    const latest = (branch: string) => releases.filter(r => !r.draft && r.prerelease === (branch==="pre") &&
-      r.tag_name.startsWith("firmware-"+branch+"-") && /^[a-zA-Z0-9._-]+$/.test(r.tag_name))
-      .sort((a,b)=>b.published_at.localeCompare(a.published_at))[0];
-    const stable = latest("main");
-    const preview = channel.value === "pre" ? latest("pre") : undefined;
-    const release = preview && (!stable || preview.published_at > stable.published_at) ? preview : stable;
+    if (channel.value !== "main" && channel.value !== "pre")
+      throw Error("请选择正式版或预览版固件");
+    const release = selected || selectFirmwareRelease(await listReleases(), channel.value);
     if (!release) throw Error("该通道暂无固件");
     const asset = release.assets.find(a=>a.name==="firmware.bin");
     if (!asset || asset.size>0x1f0000 || !asset.digest?.startsWith("sha256:"))
@@ -323,12 +348,143 @@ async function fetchFirmware() {
     const version = new TextDecoder().decode(data.slice(48,80)).split("\0")[0];
     if (!version.startsWith("ppnet-")) throw Error("固件不支持 OTA");
     file.value = new File([data],release.tag_name+".bin");
+    fileTag = release.tag_name;
+    fileVersion = deviceFirmwareVersion(version);
     const number = release.tag_name.replace(/^firmware-(main|pre)-/, "");
-    releaseNote.value = (channel.value === "main" ? "正式版 " : release === stable ? "预览版与正式版相同 " : "预览版 ") + number + (firmwareLabel(version) === number ? "" : " · " + firmwareLabel(version)) + " · SHA-256 已验证";
+    releaseNote.value = (channel.value === "main" ? "正式版 " : release.prerelease ? "预览版 " : "预览版通道 · 正式版 ") + number + (firmwareLabel(version) === number ? "" : " · " + firmwareLabel(version)) + " · SHA-256 已验证";
   } catch(e) {
     releaseNote.value = (e instanceof Error ? e.message : String(e)) + (localHost && channel.value !== "bundle" ? "。可选择随包固件或本地 BIN。" : "。可切换到本地 BIN。");
   } finally { downloading.value=false; }
 }
+let fwCandidateTag = "", fwCandidateVersion = "", fwTriedTag = "";
+const autoFwAvailable = ref(false), autoUpgrading = ref("");
+let fwDetectBusy = false, autoFwBusy = false, autoInterval = 0;
+let fwLastDetect = 0;
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const deviceFirmware = computed(() => deviceFirmwareVersion(state.value[10] || ""));
+function fwReadyMessage(number: string) {
+  return `固件 ${number} 已自动拉取并通过校验，` +
+    (autoFirmware.value ? "空闲时自动升级已配对的 USB 设备。" : "可手动上传，或开启空闲时自动安装。");
+}
+function setAutoFirmware(value: boolean) {
+  autoFirmware.value = value;
+  try { localStorage.setItem("plugpet.update.firmware.auto", value ? "1" : "0"); } catch {}
+  if (autoFwAvailable.value) autoFwNote.value = fwReadyMessage(fwCandidateVersion);
+  if (value) void autoFirmwareTick();
+}
+async function detectFirmware() {
+  if (!localHost || fwDetectBusy || downloading.value || uploading.value || autoUpgrading.value) return;
+  fwLastDetect = Date.now();
+  if (channel.value !== "main" && channel.value !== "pre") {
+    autoFwAvailable.value = false;
+    autoFwNote.value = "当前固件来源为离线或本地文件，未启用自动检查。";
+    return;
+  }
+  const current = deviceFirmware.value;
+  if (!current) {
+    autoFwNote.value = props.connected
+      ? (state.value[10] ? `设备版本 ${state.value[10]} 不含发布编号，请手动升级。` : "正在读取设备固件版本…")
+      : "连接设备后自动识别并拉取固件更新。";
+    return;
+  }
+  fwDetectBusy = true;
+  try {
+    const release = selectFirmwareRelease(await listReleases(), channel.value);
+    if (!release) {
+      autoFwAvailable.value = false;
+      autoFwNote.value = "当前通道暂无可用固件。";
+      return;
+    }
+    const number = tagVersion(release.tag_name);
+    fwCandidateTag = release.tag_name;
+    fwCandidateVersion = number;
+    if (number <= current) {
+      autoFwAvailable.value = false;
+      autoFwNote.value = `设备固件 ${current} 已是最新（${channel.value === "pre" ? "预览" : "正式"}通道）。`;
+      return;
+    }
+    autoFwAvailable.value = true;
+    if (fileTag === release.tag_name && fileVersion === number) {
+      autoFwNote.value = fwReadyMessage(number);
+      return;
+    }
+    autoFwNote.value = `发现新固件 ${number}（设备 ${current}），正在自动拉取并校验…`;
+    await fetchFirmware(release);
+    if (fileTag === release.tag_name) {
+      autoFwNote.value = fwReadyMessage(number);
+      void autoFirmwareTick();
+    } else {
+      autoFwNote.value = "自动拉取固件失败：" + (releaseNote.value || "请检查网络");
+    }
+  } catch (e) {
+    autoFwAvailable.value = false;
+    autoFwNote.value = "自动检查固件失败：" + (e instanceof Error ? e.message : String(e));
+  } finally {
+    fwDetectBusy = false;
+  }
+}
+async function autoFirmwareTick() {
+  if (autoFwBusy || !autoFirmware.value || !localHost || autoUpgrading.value ||
+      !props.connected || props.wireless || !paired.value || !autoFwAvailable.value ||
+      !file.value || fileTag !== fwCandidateTag || fwTriedTag === fwCandidateTag ||
+      props.transferring || uploading.value || flashing.value || downloading.value || blocked.value ||
+      !isIdle(60_000)) return;
+  autoFwBusy = true;
+  try {
+    const background = await bridge<{ running: boolean }>("backgroundCast", { action: "status" })
+      .catch(() => ({ running: true }));
+    if (background.running || !autoFirmware.value || !isIdle(60_000) || blocked.value ||
+        !props.connected || props.wireless) return;
+    const version = fwCandidateVersion;
+    fwTriedTag = fwCandidateTag;
+    autoUpgrading.value = version;
+    autoFwNote.value = `当前空闲，正在自动升级到固件 ${version}…`;
+    if (await upload(true)) {
+      autoFwNote.value = `固件 ${version} 已上传，正在等待设备重启并确认版本…`;
+      void waitForUpgrade(version);
+    } else {
+      autoUpgrading.value = "";
+      autoFwNote.value = "自动升级未完成：" + (otaNote.value || "请检查设备连接");
+    }
+  } finally {
+    autoFwBusy = false;
+  }
+}
+async function waitForUpgrade(version: string) {
+  for (let i = 0; i < 60 && autoUpgrading.value === version; i++) {
+    if (props.connected) await send("status");
+    await pause(1000);
+  }
+  if (autoUpgrading.value === version) {
+    autoUpgrading.value = "";
+    autoFwNote.value = `固件 ${version} 已上传，但 60 秒内未确认新版本；请重新连接设备后核对版本。`;
+  }
+}
+watch(deviceFirmware, (now, before) => {
+  if (autoUpgrading.value && now && now >= autoUpgrading.value) {
+    const version = autoUpgrading.value;
+    autoUpgrading.value = "";
+    autoFwAvailable.value = false;
+    autoFwNote.value = `设备已自动更新并运行固件 ${now}。`;
+    file.value = undefined;
+    fileTag = "";
+    fileVersion = "";
+    fwTriedTag = "";
+    return;
+  }
+  if (autoUpgrading.value) return;
+  if (now !== before) {
+    fwTriedTag = "";
+    void detectFirmware();
+  }
+});
+onMounted(() => {
+  autoInterval = window.setInterval(() => {
+    if (props.connected && Date.now() - fwLastDetect >= 15 * 60_000) void detectFirmware();
+    void autoFirmwareTick();
+  }, 5000);
+});
+onUnmounted(() => clearInterval(autoInterval));
 const otaNote = ref("");
 watch([file, channel, ip, paired, downloading, () => props.wireless], () => {
   if (!uploading.value) otaNote.value = "";
@@ -344,22 +500,24 @@ const blocked = computed(() => {
   if (file.value.size < 256 || file.value.size > 0x1f0000) return "应用大小无效，上限为 1984 KiB";
   return "";
 });
-async function upload() {
-  if (blocked.value || uploading.value) return;
+async function upload(automatic=false) {
+  if (blocked.value || uploading.value || (!automatic && autoUpgrading.value)) return false;
   const target = ip.value;
   const key = localStorage.getItem("plugpet.ota.key");
-  if (!file.value || !key) return;
+  if (!file.value || !key) return false;
   if (!crypto.subtle) {
     otaNote.value = "请通过 127.0.0.1 打开 WebUI";
-    return;
+    return false;
   }
   if (
     !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(target) ||
     target.split(".").some((n) => Number(n) > 255)
-  )
-    return (otaNote.value = "请输入有效 IPv4 地址");
+  ) {
+    otaNote.value = "请输入有效 IPv4 地址";
+    return false;
+  }
   if (
-    !confirm(
+    !automatic && !confirm(
       "向 " +
         target +
         " 上传 " +
@@ -367,14 +525,15 @@ async function upload() {
         " 并重启？升级期间请勿断电。",
     )
   )
-    return;
+    return false;
   if (props.wireless) {
     otaNote.value = "升级前请先断开上方无线连接，再上传固件。";
-    return;
+    return false;
   }
   uploading.value = true;
   progress.value = 0;
   otaNote.value = "正在验证固件…";
+  let accepted = false;
   try {
     if (file.value.size > 0x1f0000) throw Error("固件超过分区大小");
     const image = new Uint8Array(await file.value.arrayBuffer());
@@ -427,11 +586,13 @@ async function upload() {
       x.send(new Blob([hex(digest) + hex(mac), image], { type: "text/plain" }));
     });
     otaNote.value = "设备已接受固件，重启后请核对版本和启动槽";
+    accepted = true;
   } catch (e) {
     otaNote.value = String(e);
   } finally {
     uploading.value = false;
   }
+  return accepted;
 }
 
 const usbPort = ref(""), usbPorts = ref<string[]>([]), usbFile = ref<File>();
@@ -740,23 +901,27 @@ async function flashUsb() {
             </label>
             <div class="sourceRow">
               <label>固件来源
-                <select v-model="channel" @change="changeChannel" :disabled="uploading || downloading">
+                <select v-model="channel" @change="changeChannel" :disabled="uploading || downloading || !!autoUpgrading">
                   <option value="main">正式版 · main</option>
                   <option value="pre">预览版 · pre</option>
                   <option v-if="localHost" value="bundle">随包固件 · 离线</option>
                   <option value="local">本地 BIN</option>
                 </select>
               </label>
-              <button v-if="channel !== 'local'" class="outline" :disabled="downloading || uploading" @click="fetchFirmware">
+              <button v-if="channel !== 'local'" class="outline" :disabled="downloading || uploading || !!autoUpgrading" @click="fetchFirmware()">
                 {{ downloading ? "获取中…" : file ? "重新获取" : channel === "bundle" ? "读取随包固件" : "获取最新固件" }}
               </button>
               <input v-else aria-label="本地 BIN" :disabled="uploading" type="file" accept=".bin"
-                @change="file = ($event.target as HTMLInputElement).files?.[0]" />
+                @change="chooseLocalFirmware" />
             </div>
+            <label class="auto"><input type="checkbox" :checked="autoFirmware"
+              @change="setAutoFirmware(($event.target as HTMLInputElement).checked)" />
+              自动识别并拉取新固件；空闲且未投屏时，自动安装到已配对的 USB 设备</label>
+            <div v-if="autoFwNote" role="status" class="result">{{ autoFwNote }}</div>
             <div v-if="releaseNote" role="status" class="result">{{ releaseNote }}</div>
             <progress v-if="uploading" :value="progress" max="100" />
             <div v-if="otaNote || blocked" role="status">{{ otaNote || blocked }}</div>
-            <button class="primary" :disabled="!!blocked || uploading" @click="upload">
+            <button class="primary" :disabled="!!blocked || uploading || !!autoUpgrading" @click="upload(false)">
               {{ uploading ? "正在升级 · " + progress + "%" : "上传固件并重启" }}
             </button>
           </section>
@@ -801,7 +966,10 @@ async function flashUsb() {
                 <button class="outline" :disabled="working" @click="checkUpdate">检查更新</button>
               </div>
               <div role="status">{{ updateNote }}</div>
-              <small v-if="connected || uploading || flashing">更新前请断开设备，等待升级结束。</small>
+              <label class="auto"><input type="checkbox" :checked="webAutoInstall"
+                @change="setWebAutoInstall(($event.target as HTMLInputElement).checked)" />
+                自动检查并后台拉取；空闲且未连接设备时，自动安装并刷新</label>
+              <small v-if="connected || uploading || flashing">自动安装会等待断开设备、停止烧录/投屏并保持空闲；也可手动更新。</small>
               <button class="primary" v-if="available" :disabled="working || connected || busy || uploading || flashing" @click="install()">更新并刷新页面</button>
               <button v-if="hasBackup" :disabled="working || connected || busy || uploading || flashing" @click="install(true)">恢复上一版页面</button>
             </template>
@@ -822,6 +990,8 @@ async function flashUsb() {
 .backup {display:flex;align-items:center;gap:22px;flex-wrap:wrap}
 .backup div {flex:1 1 360px}
 .notice {padding:10px 16px;background:var(--wash);border-radius:10px}
+.auto {display:flex;align-items:flex-start;gap:8px;margin:10px 0;color:var(--quiet);font-size:13px}
+.auto input {width:auto;flex:none;margin-top:2px}
 header h2 {overflow-wrap:anywhere;font-size:22px}
 header > div,section {min-width:0}
 header {background:linear-gradient(105deg,var(--wash),var(--pane) 68%)}
