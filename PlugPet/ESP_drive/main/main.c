@@ -409,7 +409,7 @@ typedef struct {
 
 /*
  * 每个 [anim:X] 的独立资源缓存：基础帧（不镜像）+ x/y/xy 三种镜像变体，
- * 全部在 PSRAM。常驻/预加载/播放共用，切换动画不读 SD。
+ * 短动画缓存整段，长动画缓存首帧，其余按播放顺序读取。
  */
 typedef struct {
     bool valid;
@@ -462,9 +462,9 @@ typedef struct {
     int scale_w, scale_h, scale_y;
     size_t added;           /* 基础帧累计字节 */
     size_t mirror_added;    /* 当前镜像模式累计字节 */
-    bool room_reserved, compact, startup;
+    bool room_reserved, streaming, startup;
     int64_t started_us;
-    uint32_t open_us, read_us, crc_us, copy_us, compact_us, lcd_us, bytes_read;
+    uint32_t open_us, read_us, crc_us, copy_us, lcd_us, bytes_read;
 } anim_load_job_t;
 
 typedef enum {
@@ -527,6 +527,16 @@ static sys_cfg_t s_cfg;
 
 static lv_img_dsc_t s_frame_dsc[SYS_MAX_CACHED_FRAMES];  /* 当前播放动画的描述符 */
 static int s_anim_frame_count;
+/*
+ * Slot zero stays in anim_cache_t.base[0]. Slots 1 and 2 are ping-pong
+ * buffers for the next streamed frame, so decoding never overwrites the
+ * pixels currently passed to LVGL. Only the render task owns these buffers.
+ */
+static struct {
+    img_buf_t buf[3];
+    size_t reserved[3];
+    int mode, visible, ready;
+} s_stream;
 static anim_cache_t s_anim_cache[SYS_MAX_ANIMS];         /* 每个动画独立的 PSRAM 缓存 */
 static size_t s_anim_cache_bytes;                        /* 所有动画缓存占用（像素字节） */
 static anim_load_job_t s_anim_job;                       /* 后台预加载任务（一次一个） */
@@ -3538,11 +3548,24 @@ static void anim_frames_drop(img_buf_t *frames, int count)
     free(frames);
 }
 
+static void anim_stream_reset(void)
+{
+    if (s_anim_job.streaming) anim_job_abort(false);
+    for (int i = 1; i <= 2; ++i) {
+        size_t reserved = s_stream.reserved[i];
+        img_buf_release(&s_stream.buf[i]);
+        s_anim_cache_bytes = s_anim_cache_bytes >= reserved
+            ? s_anim_cache_bytes - reserved : 0;
+    }
+    memset(&s_stream, 0, sizeof(s_stream));
+}
+
 static void anim_stop_playing(bool hide)
 {
     if (hide && s_anim_img != NULL) {
         lv_obj_add_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
     }
+    anim_stream_reset();
     s_anim_active = false;
 }
 
@@ -3746,12 +3769,23 @@ static void anim_job_abort(bool failed)
         return;
     }
     int idx = j->idx;
+    int frame = j->frame;
     boot_read_drain();
     if (j->fd >= 0) {
         close(j->fd);
     }
     free(j->scale_out);
+    bool streaming = j->streaming;
     memset(j, 0, sizeof(*j));
+    if (streaming) {
+        s_stream.ready = 0;
+        if (failed) {
+            ESP_LOGE(TAG, "anim [%d] stream frame %d failed, holding last frame",
+                     idx, frame);
+            s_anim_active = false;
+        }
+        return; // Keep the visible pixels and the cached first frame alive.
+    }
 
     if (failed) {
         ESP_LOGE(TAG, "preload anim [%d]: failed, partial cache dropped", idx);
@@ -3768,36 +3802,12 @@ static void anim_job_finish_frame(void)
     anim_cache_t *c = &s_anim_cache[j->idx];
     img_buf_t *b = j->dst;
 
-    // Binary transparency can use LVGL's RGB565 color key without changing TF files.
     b->keyed = false;
-    if (j->compact && b->bpp == 3) {
-        int64_t before = esp_timer_get_time();
-        lv_color_t key = LV_COLOR_CHROMA_KEY;
-        size_t pixels = (size_t)b->w * b->h;
-        for (size_t k = 0; k < pixels; ++k) {
-            const uint8_t *px = b->data + 3 * k;
-            uint16_t color;
-            memcpy(&color, px, sizeof(color));
-            if (px[2] && (px[2] != 255 || color == key.full)) {
-                ESP_LOGE(TAG, "anim [%d] cannot compact frame %d", j->idx, j->frame);
-                anim_job_abort(true);
-                return;
-            }
-            if (!px[2]) {
-                color = key.full;
-            }
-            memcpy(b->data + 2 * k, &color, sizeof(color));
-        }
-        uint8_t *small = realloc(b->data, pixels * 2);
-        if (!small) {
-            anim_job_abort(true);
-            return;
-        }
-        b->data = small;
-        b->cap = pixels * 2;
-        b->bpp = 2;
-        b->keyed = true;
-        j->compact_us += esp_timer_get_time() - before;
+    if (j->streaming) {
+        img_mirror_in_place(b, s_stream.mode & 1, s_stream.mode & 2);
+        s_stream.ready = j->frame;
+        memset(j, 0, sizeof(*j));
+        return;
     }
     size_t bytes = (size_t)b->w * b->h * (size_t)img_buf_bpp(b);
     j->added += bytes;
@@ -3824,11 +3834,11 @@ static void anim_job_finish_frame(void)
         s_boot_load_ms = (unsigned)((esp_timer_get_time() - j->started_us) / 1000);
         s_boot_read_ms = j->read_us / 1000;
     }
-    ESP_LOGI(TAG, "profile [%d] ms: total=%u open=%u read=%u crc=%u copy=%u compact=%u lcd=%u bytes=%u",
+    ESP_LOGI(TAG, "profile [%d] ms: total=%u open=%u read=%u crc=%u copy=%u lcd=%u bytes=%u",
              j->idx, (unsigned)((esp_timer_get_time() - j->started_us) / 1000),
              (unsigned)(j->open_us / 1000), (unsigned)(j->read_us / 1000),
              (unsigned)(j->crc_us / 1000), (unsigned)(j->copy_us / 1000),
-             (unsigned)(j->compact_us / 1000), (unsigned)(j->lcd_us / 1000),
+             (unsigned)(j->lcd_us / 1000),
              (unsigned)j->bytes_read);
     ESP_LOGI(TAG, "anim [%d] %s cached: %d frame(s) %ux%u, base %u KB (total %u KB)",
              j->idx, a->name, j->count, c->base[0].w, c->base[0].h,
@@ -3837,7 +3847,7 @@ static void anim_job_finish_frame(void)
     j->phase = ANIM_JOB_MIRROR;
     /* Startup uses the base frames. Leave room for resident resources
        and build other mirror modes on demand. */
-    j->mirror_mode = j->startup ? MIRROR_MODE_COUNT : 1;
+    j->mirror_mode = (j->startup || c->count < a->frames) ? MIRROR_MODE_COUNT : 1;
     j->mirror_frame = 0;
     j->mirror_added = 0;
 }
@@ -3959,7 +3969,7 @@ static bool anim_job_step(void)
         }
         /* Read large aligned blocks into internal RAM so SDMMC can use
            multi-sector DMA instead of bouncing each sector to PSRAM. */
-        j->dst = &c->base[j->frame];
+        if (!j->streaming) j->dst = &c->base[j->frame];
         j->hdr_read = 0;
         j->phase = ANIM_JOB_HEADER;
         return true;
@@ -4007,30 +4017,33 @@ static bool anim_job_step(void)
         j->expected_crc = rd_u32_le(j->hdr + 16);
         j->scale_w = a->w > 0 ? a->w : w;
         j->scale_h = a->h > 0 ? a->h : h;
-        if (!j->room_reserved) {
-            /* 优先按“基础帧 + x/y/xy 三个变体”预留；大动画放不下时先保证基础帧，
-             * 镜像在 ANIM_JOB_MIRROR 里逐模式尝试（见 anim_job_mirror_step）。 */
-            size_t frame = (size_t)j->scale_w * j->scale_h * (size_t)j->bpp;
-            size_t base_need = frame * (size_t)j->count;
-            size_t total_need = base_need * MIRROR_MODE_COUNT;
-            if (!j->startup && total_need <= SYS_ANIM_CACHE_MAX &&
-                anim_cache_make_room(total_need, j->idx)) {
-                /* 完整预留成功 */
-            } else {
-                if (!j->startup) {
-                    ESP_LOGW(TAG, "anim [%d]: %u B base, %u B with mirrors (cap %u B); "
-                             "load base first",
-                             j->idx, (unsigned)base_need, (unsigned)total_need,
-                             (unsigned)SYS_ANIM_CACHE_MAX);
-                }
-                if (j->bpp == 3 && base_need > SYS_ANIM_CACHE_MAX) {
-                    j->compact = true;
-                    base_need = base_need / 3 * 2;
-                }
-                if (!anim_cache_make_room(base_need, j->idx)) {
+        if (j->scale_w > UINT16_MAX || j->scale_h > UINT16_MAX ||
+            (uint64_t)j->scale_w * j->scale_h * j->bpp > IMG_MAX_DATA_SIZE) {
+            anim_job_abort(true);
+            return false;
+        }
+        size_t frame = (size_t)j->scale_w * j->scale_h * j->bpp;
+        if (j->streaming) {
+            size_t *reserved = &s_stream.reserved[j->dst - s_stream.buf];
+            size_t need = frame > size ? frame : size;
+            if (need > *reserved) {
+                size_t extra = need - *reserved;
+                if (!anim_cache_make_room(extra, j->idx)) {
                     anim_job_abort(true);
                     return false;
                 }
+                s_anim_cache_bytes += extra;
+                *reserved = need;
+            }
+        } else if (!j->room_reserved) {
+            // Leave half the shared budget available for other actions.
+            if (j->count > 1 && (frame * j->count > SYS_ANIM_CACHE_MAX / 2 ||
+                !anim_cache_make_room(frame * j->count, j->idx))) {
+                c->count = j->count = 1;
+            }
+            if (!anim_cache_make_room(frame * j->count, j->idx)) {
+                anim_job_abort(true);
+                return false;
             }
             j->room_reserved = true;
         }
@@ -4231,6 +4244,10 @@ static bool anim_job_begin(int idx)
         return false;
     }
     if (s_anim_job.active) {
+        /* Do not disturb the in-flight read for a live streamed frame. */
+        if (s_anim_job.streaming) {
+            return false;
+        }
         anim_job_abort(false);
     }
     if (c->valid) {
@@ -4239,11 +4256,7 @@ static bool anim_job_begin(int idx)
     }
 
     int count = a->frames;
-    if (count > SYS_MAX_CACHED_FRAMES) {
-        ESP_LOGW(TAG, "anim %d frames=%d > cache limit %d, use first %d",
-                 idx, count, SYS_MAX_CACHED_FRAMES, SYS_MAX_CACHED_FRAMES);
-        count = SYS_MAX_CACHED_FRAMES;
-    }
+    if (count > SYS_MAX_CACHED_FRAMES) count = 1;
     if (count <= 0) {
         return false;
     }
@@ -4339,11 +4352,18 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     anim_cfg_t *a = &s_cfg.anims[idx];
 
     /* 播放优先：放弃其它动画的后台预加载，避免内存/时间互相挤占 */
-    if (s_anim_job.active && s_anim_job.idx != idx) {
+    if (s_anim_job.active && (s_anim_job.streaming || s_anim_job.idx != idx)) {
         ESP_LOGI(TAG, "cancel background preload [%d] for play [%d]",
                  s_anim_job.idx, idx);
         anim_job_abort(false);
     }
+    /*
+     * A previous streamed animation may still hold two frame buffers. Drop
+     * them before reserving cache space for the new playback, otherwise stale
+     * decode buffers can make a switch fail even though they are no longer
+     * needed.
+     */
+    anim_stream_reset();
 
     bool was_cached = s_anim_cache[idx].valid;
     int mode = (cmd->mirror_x ? 1 : 0) | (cmd->mirror_y ? 2 : 0);
@@ -4367,6 +4387,7 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         return;
     }
     int count = c->count;
+    int total_frames = a->frames;
     const img_buf_t *active = c->base;
 
     if (mode != 0) {
@@ -4390,7 +4411,7 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         fill_frame_dsc_from(active, i);
     }
 
-    s_anim_frame_count = count;
+    s_anim_frame_count = total_frames;
     s_cur_anim = idx;
     s_cur_frame = 0;
     s_anim_active = true;
@@ -4406,13 +4427,13 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         }
         s_play_stop_frame = -1;
     }
-    if (s_play_stop_frame >= count) {
-        ESP_LOGW(TAG, "stop frame %d >= %d, clamp", s_play_stop_frame, count);
-        s_play_stop_frame = count - 1;
+    if (s_play_stop_frame >= total_frames) {
+        ESP_LOGW(TAG, "stop frame %d >= %d, clamp", s_play_stop_frame, total_frames);
+        s_play_stop_frame = total_frames - 1;
     }
-    if (s_play_clean_frame >= count) {
-        ESP_LOGW(TAG, "clean frame %d >= %d, clamp", s_play_clean_frame, count);
-        s_play_clean_frame = count - 1;
+    if (s_play_clean_frame >= total_frames) {
+        ESP_LOGW(TAG, "clean frame %d >= %d, clamp", s_play_clean_frame, total_frames);
+        s_play_clean_frame = total_frames - 1;
     }
     s_play_back = cmd->report_back;
     s_play_reported = false;
@@ -4429,6 +4450,12 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     }
 
     lv_img_set_src(s_anim_img, &s_frame_dsc[0]);
+    s_stream.mode = mode;
+    if (count < a->frames) {
+        ESP_LOGI(TAG, "anim [%d] streaming %d frames (%d cached, %s)",
+                 idx, total_frames, count,
+                 mode == 0 ? "no mirror" : (mode == 3 ? "xy" : (mode == 1 ? "x" : "y")));
+    }
     lv_obj_set_pos(s_anim_img, x, y);
     lv_obj_clear_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
     if (startup) {
@@ -4457,14 +4484,44 @@ static void anim_tick(void)
         s_anim_img == NULL) {
         return;
     }
+    int next = (s_cur_frame + 1) % s_anim_frame_count;
+    int slot = next;
+    bool streaming = s_anim_cache[s_cur_anim].count < s_anim_frame_count;
+    if (streaming && next != 0) {
+        slot = s_stream.visible == 1 ? 2 : 1;
+        if (s_stream.ready != next) {
+            if (s_anim_job.active && !s_anim_job.streaming) {
+                /*
+                 * A background preload and a streamed frame share the single
+                 * read job. Playback wins: cancel the preload instead of
+                 * stalling the streamed animation until the whole preload ends.
+                 */
+                ESP_LOGI(TAG, "stream [%d]: cancel preload [%d] for frame %d",
+                         s_cur_anim, s_anim_job.idx, next);
+                anim_job_abort(false);
+            }
+            if (!s_anim_job.active) {
+                s_anim_job = (anim_load_job_t){
+                    .active = true, .streaming = true, .phase = ANIM_JOB_OPEN,
+                    .idx = s_cur_anim, .frame = next, .count = s_anim_frame_count,
+                    .fd = -1, .dst = &s_stream.buf[slot],
+                };
+            }
+            return; // Pump in bounded slices; do not advance the clock or cycle count.
+        }
+    }
     TickType_t now = xTaskGetTickCount();
     if ((int32_t)(now - s_next_tick) < 0) {
         return;
     }
 
     anim_cfg_t *a = &s_cfg.anims[s_cur_anim];
-    int next = s_cur_frame + 1;
-    if (next >= s_anim_frame_count) {
+    if (streaming) {
+        if (slot) fill_frame_dsc_from(s_stream.buf, slot);
+        s_stream.visible = slot;
+        s_stream.ready = 0;
+    }
+    if (!next) {
         s_play_cycles++;
         bool completed = (s_play_times > 0 &&
                           s_play_cycles >= s_play_times &&
@@ -4494,7 +4551,7 @@ static void anim_tick(void)
                                              : s_play_stop_frame;
         if (target >= 0 && next == target) {
             s_cur_frame = next;
-            lv_img_set_src(s_anim_img, &s_frame_dsc[next]);
+            lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
             s_anim_active = false;
             if (s_play_clean_frame >= 0) {
                 lv_obj_add_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
@@ -4508,7 +4565,7 @@ static void anim_tick(void)
     }
 
     s_cur_frame = next;
-    lv_img_set_src(s_anim_img, &s_frame_dsc[next]);
+    lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
     lv_timer_ready(_lv_disp_get_refr_timer(s_lv_disp));
     ui_refresh();
 
@@ -4612,6 +4669,11 @@ static void report_ram(bool reply)
                      c->pinned ? " pinned" : "");
         }
     }
+    if (s_stream.reserved[1] || s_stream.reserved[2]) {
+        ESP_LOGI(TAG, "  stream buffers: %u KB reserved, ready=%d visible=%d",
+                 (unsigned)((s_stream.reserved[1] + s_stream.reserved[2]) / 1024),
+                 s_stream.ready, s_stream.visible);
+    }
 
     if (reply && s_uart_ready) {
         char msg[32];
@@ -4634,7 +4696,10 @@ static void cmd_preload(const sys_cmd_t *cmd)
         }
         /* 关键：预加载放到后台分片执行，播放中的动画不会停住 */
         if (!anim_job_begin(n)) {
-            if (!s_anim_job.active && !s_anim_cache[n].valid) {
+            if (s_anim_job.active && s_anim_job.streaming) {
+                ESP_LOGW(TAG, "preload anim [%d]: busy while streaming anim [%d]",
+                         n, s_cur_anim);
+            } else if (!s_anim_job.active && !s_anim_cache[n].valid) {
                 ESP_LOGE(TAG, "preload anim [%d] %s failed", n,
                          s_cfg.anims[n].name);
             }
@@ -4809,9 +4874,13 @@ static void cmd_unload(const sys_cmd_t *cmd)
             return;
         }
         if (s_anim_job.active && s_anim_job.idx == n) {
+            bool streaming = s_anim_job.streaming;
             anim_job_abort(false);
-            ESP_LOGI(TAG, "ul:anim,%d: background preload cancelled", n);
-            return;
+            if (!streaming) {
+                ESP_LOGI(TAG, "ul:anim,%d: background preload cancelled", n);
+                return;
+            }
+            /* A streaming read belongs to the live animation, not a preload. */
         }
         anim_cache_t *c = &s_anim_cache[n];
         if (!c->valid) {
