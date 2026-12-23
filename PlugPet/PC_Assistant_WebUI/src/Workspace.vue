@@ -1,6 +1,16 @@
 <script setup lang="ts">
 import { ref, computed } from "vue";
 import Media from "./Media.vue";
+import { decodeEspimg } from "./media";
+import {
+  buildCommand,
+  defaultCommand,
+  draftError,
+  parseCommand,
+  rawCommandError,
+  type CommandDraft,
+  type CommandKind,
+} from "./commands";
 const media = ref(false);
 import { watch, watchEffect } from "vue";
 import { defaults, thresholds, type sample } from "./touch";
@@ -123,12 +133,18 @@ const input = ref<HTMLInputElement>(),
   inspection = ref(""),
   cmd = ref(""),
   edit = ref(-1);
-const anim = ref(0),
-  x = ref(-1),
-  y = ref(-1),
-  loops = ref(0),
-  mirror = ref(""),
-  back = ref(false);
+const draft = ref<CommandDraft | null>(null);
+const cmdError = computed(() =>
+  draft.value ? draftError(draft.value) : rawCommandError(cmd.value),
+);
+const previewAssets = ref<
+  Record<string, { url: string; w: number; h: number }>
+>({});
+let previewGeneration = 0;
+const previewKey = computed(() =>
+  draft.value ? draft.value.kind + ":" + draft.value.index : "",
+);
+const previewAsset = computed(() => previewAssets.value[previewKey.value]);
 const info = [
   "松开时立即执行",
   "按下时立即执行",
@@ -165,6 +181,145 @@ function persist() {
 function reset() {
   edit.value = -1;
   cmd.value = "";
+  draft.value = null;
+}
+function syncDraft() {
+  draft.value = parseCommand(cmd.value)?.draft ?? null;
+}
+function chooseResource(r: { kind: string; id: number }) {
+  if (r.kind !== "anim" && r.kind !== "img" && r.kind !== "ui") return;
+  cmd.value = buildCommand(defaultCommand(r.kind, r.id));
+  draft.value = parseCommand(cmd.value)?.draft ?? null;
+}
+function updateNumber(
+  key: "index" | "x" | "y" | "loops" | "stopFrame" | "cleanFrame" | "width" | "height",
+  nullable: boolean,
+  event: Event,
+) {
+  if (!draft.value) return;
+  const raw = (event.target as HTMLInputElement).value;
+  const value = raw === "" ? null : Number(raw);
+  const fields = draft.value as unknown as Record<string, number | null>;
+  fields[key] = nullable ? value : (value ?? (key === "stopFrame" || key === "cleanFrame" ? -1 : 0));
+}
+watch(
+  draft,
+  (value) => {
+    if (value) cmd.value = buildCommand(value);
+  },
+  { deep: true },
+);
+function resourceName(kind: string, id: number) {
+  return (
+    cfg.value.resources.find((r) => r.kind === kind && r.id === id)?.name ||
+    (kind === "ui" ? "界面" : kind === "img" ? "图片" : "动画") + " " + id
+  );
+}
+const previewSize = computed(() => {
+  const d = draft.value;
+  const a = previewAsset.value;
+  if (!d) return { w: 0, h: 0 };
+  if (d.kind === "ui") return { w: 200, h: 140 };
+  if (d.kind === "img" && d.width > 0 && d.height > 0)
+    return { w: d.width, h: d.height };
+  return a ? { w: a.w, h: a.h } : { w: 120, h: 80 };
+});
+const previewPos = computed(() => {
+  const d = draft.value,
+    s = previewSize.value;
+  return {
+    x: d?.x ?? Math.round((240 - s.w) / 2),
+    y: d?.y ?? Math.round((240 - s.h) / 2),
+  };
+});
+const previewStyle = computed(() => {
+  const p = previewPos.value,
+    s = previewSize.value;
+  return {
+    left: (p.x / 240) * 100 + "%",
+    top: (p.y / 240) * 100 + "%",
+    width: (s.w / 240) * 100 + "%",
+    height: (s.h / 240) * 100 + "%",
+  };
+});
+const previewMirror = computed(() => {
+  const m = draft.value?.mirror || "";
+  if (!m) return "none";
+  return `scale(${m.includes("x") ? -1 : 1}, ${m.includes("y") ? -1 : 1})`;
+});
+let dragStart:
+  | { px: number; py: number; x: number; y: number; scale: number }
+  | null = null;
+function startDrag(e: PointerEvent) {
+  if (!draft.value || (e.pointerType === "mouse" && e.button !== 0)) return;
+  const stage = (e.currentTarget as HTMLElement).parentElement;
+  if (!stage) return;
+  dragStart = {
+    px: e.clientX,
+    py: e.clientY,
+    x: previewPos.value.x,
+    y: previewPos.value.y,
+    scale: 240 / stage.getBoundingClientRect().width,
+  };
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  e.preventDefault();
+}
+function moveDrag(e: PointerEvent) {
+  if (!dragStart || !draft.value) return;
+  const clamp = (v: number) => Math.min(239, Math.max(-240, Math.round(v)));
+  draft.value.x = clamp(dragStart.x + (e.clientX - dragStart.px) * dragStart.scale);
+  draft.value.y = clamp(dragStart.y + (e.clientY - dragStart.py) * dragStart.scale);
+}
+function endDrag(e: PointerEvent) {
+  dragStart = null;
+  const el = e.currentTarget as HTMLElement;
+  if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+}
+function previewPath(r: {
+  kind: string;
+  name: string;
+  dir?: string;
+  prefix?: string;
+  start?: string;
+}) {
+  const dir = (r.dir || "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  if (r.kind === "img")
+    return (dir.endsWith(".espimg")
+      ? dir
+      : dir + "/" + (r.name || dir.split("/").pop() || "") + ".espimg"
+    ).toLowerCase();
+  if (r.kind === "anim") {
+    const prefix = r.prefix || dir.split("/").pop() || "";
+    return (dir + "/" + prefix + "_" + (Number(r.start || 0) || 0) + ".espimg").toLowerCase();
+  }
+  return "";
+}
+async function readPreviews(raw: string, files: File[]) {
+  const generation = ++previewGeneration;
+  const assets: Record<string, { url: string; w: number; h: number }> = {};
+  const byPath = new Map(
+    files.map((f) => [f.webkitRelativePath.split("/").slice(1).join("/").toLowerCase(), f]),
+  );
+  for (const r of parseConfig(raw).resources) {
+    if (r.kind === "ui") continue;
+    const file = byPath.get(previewPath(r));
+    if (!file || file.size > 2_000_000) continue;
+    try {
+      const image = decodeEspimg(new Uint8Array(await file.arrayBuffer()));
+      const canvas = document.createElement("canvas");
+      canvas.width = image.w;
+      canvas.height = image.h;
+      canvas.getContext("2d")!.putImageData(new ImageData(image.rgba, image.w, image.h), 0, 0);
+      assets[r.kind + ":" + r.id] = {
+        url: canvas.toDataURL("image/png"),
+        w: image.w,
+        h: image.h,
+      };
+    } catch {
+      /* 单张预览解码失败不阻止目录加载；舞台会显示示意图。 */
+    }
+  }
+  if (generation === previewGeneration) previewAssets.value = assets;
 }
 function replace(raw: string, name: string, files?: File[]) {
   parseConfig(raw);
@@ -241,13 +396,19 @@ async function open(e: Event) {
   }
   try {
     if (file.size > 65536) throw Error("文件超过 64 KiB");
+    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      await file.arrayBuffer(),
+    );
     replace(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-        await file.arrayBuffer(),
-      ),
+      raw,
       file.webkitRelativePath || file.name,
       el === folder.value ? files : undefined,
     );
+    if (el === folder.value) void readPreviews(raw, files);
+    else {
+      previewGeneration++;
+      previewAssets.value = {};
+    }
   } catch (err) {
     status.value = String(err);
   }
@@ -274,28 +435,16 @@ function apply() {
   store(list);
 }
 function build() {
-  if (
-    ![x.value, y.value, loops.value, anim.value].every(Number.isInteger) ||
-    loops.value < 0 ||
-    loops.value > 65535 ||
-    ![x.value, y.value].every((v) => v >= -1 && v < 240) ||
-    anim.value < 0 ||
-    anim.value > 15 ||
-    (back.value && !loops.value)
-  ) {
-    status.value = "检查编号、坐标与次数。完成回报需要有限播放次数。";
+  if (!draft.value) {
+    status.value = "请选择资源，或输入动画、图片、界面的受支持参数指令。";
     return;
   }
-  cmd.value =
-    "sa:" +
-    [
-      anim.value,
-      x.value === -1 ? "" : x.value,
-      y.value === -1 ? "" : y.value,
-      mirror.value,
-      loops.value,
-    ].join(",") +
-    (back.value ? ",,,b" : "");
+  if (cmdError.value) {
+    status.value = cmdError.value;
+    return;
+  }
+  cmd.value = buildCommand(draft.value);
+  status.value = "参数已更新。可在预览中拖动资源调整 X/Y，再添加到事件或立即执行。";
 }
 async function run(line: string) {
   try {
@@ -614,6 +763,7 @@ async function transfer(write: boolean) {
                 @click="
                   edit = i;
                   cmd = s;
+                  syncDraft();
                 "
               >
                 <Pencil />
@@ -631,40 +781,105 @@ async function transfer(write: boolean) {
             <div class="resources">
               <button
                 v-for="r in cfg.resources"
-                @click="
-                  r.kind === 'anim'
-                    ? ((anim = r.id), (cmd = 'sa:' + r.id))
-                    : (cmd = (r.kind === 'img' ? 'pl:img,' : 'su:') + r.id)
-                "
+                :class="{ active: draft?.kind === r.kind && draft?.index === r.id }"
+                @click="chooseResource(r)"
               >
-                {{
-                  r.kind === "anim"
-                    ? "动画"
-                    : r.kind === "img"
-                      ? "预载图片"
-                      : "界面"
-                }}
+                {{ r.kind === "anim" ? "动画" : r.kind === "img" ? "图片" : "界面" }}
                 {{ r.id }} · {{ r.name }}
               </button>
             </div>
-            <div class="tools params">
-              <label>动画<input type="number" v-model.number="anim" /></label>
-              <label>X<input type="number" v-model.number="x" /></label>
-              <label>Y<input type="number" v-model.number="y" /></label>
-              <label>次数<input type="number" v-model.number="loops" /></label>
-              <select v-model="mirror">
-                <option value="">原图</option>
-                <option value="x">水平翻转</option>
-                <option value="y">垂直翻转</option>
-                <option value="xy">双向翻转</option>
-              </select>
-              <label><input type="checkbox" v-model="back" />回报</label>
-              <button @click="build">生成指令</button>
+            <div v-if="draft" class="commandStudio">
+              <div class="stage" aria-label="240×240 屏幕资源位置预览">
+                <div class="stageTop"><span>ST7789</span><b>240 × 240</b></div>
+                <div class="stageChecker">
+                  <div
+                    class="stageLayer"
+                    :class="draft.kind"
+                    :style="previewStyle"
+                    tabindex="0"
+                    :aria-label="`${resourceName(draft.kind, draft.index)}，拖动以调整位置`"
+                    @pointerdown="startDrag"
+                    @pointermove="moveDrag"
+                    @pointerup="endDrag"
+                    @pointercancel="endDrag"
+                  >
+                    <img
+                      v-if="previewAsset && draft.kind !== 'ui'"
+                      :src="previewAsset.url"
+                      :alt="resourceName(draft.kind, draft.index)"
+                      :style="{ transform: previewMirror }"
+                      draggable="false"
+                    />
+                    <div v-else class="stagePlaceholder" :style="{ transform: previewMirror }">
+                      <span>{{ draft.kind === "ui" ? "界面" : draft.kind === "img" ? "图片" : "动画" }}</span>
+                      <strong>{{ resourceName(draft.kind, draft.index) }}</strong>
+                      <small>{{ draft.kind === "ui" ? "示意图 · 界面整体平移" : "示意图 · 打开素材目录可预览首帧" }}</small>
+                    </div>
+                    <i v-if="draft.overlay" class="ovBadge">叠加</i>
+                  </div>
+                </div>
+              </div>
+              <div class="stageSide">
+                <strong>画面与位置</strong>
+                <p class="dragHint">拖动预览中的资源，或直接修改数值，X/Y 会实时同步。屏幕坐标原点在左上角。</p>
+                <div class="stageReadout">
+                  <span>X <b>{{ previewPos.x }}</b></span>
+                  <span>Y <b>{{ previewPos.y }}</b></span>
+                  <span>尺寸 <b>{{ previewSize.w }} × {{ previewSize.h }}</b></span>
+                </div>
+                <label class="overlayChoice">
+                  <input type="checkbox" v-model="draft.overlay" />
+                  <span><strong>叠加显示</strong><small>保留上一画面，把当前内容显示在最前；关闭则替换上一画面。</small></span>
+                </label>
+                <p v-if="draft.kind === 'anim' && draft.overlay" class="modeHint">动画叠加会把上一帧画面冻结为背景，再在背景上播放当前动画。</p>
+                <p v-else-if="draft.overlay" class="modeHint">上一画面保留在下面；透明的图片区域可透出下方内容。</p>
+              </div>
             </div>
-            <p>坐标 -1 居中，次数 0 循环。可选择资源或手动输入串口指令。</p>
+            <div v-if="draft" class="tools params commandFields">
+              <label>类型
+                <select v-model="draft.kind">
+                  <option value="anim">动画</option>
+                  <option value="img">图片</option>
+                  <option value="ui">界面</option>
+                </select>
+              </label>
+              <label>编号<input type="number" min="0" :value="draft.index" @input="updateNumber('index', false, $event)" /></label>
+              <label>X<input type="number" min="-240" max="239" placeholder="自动" :value="draft.x ?? ''" @input="updateNumber('x', true, $event)" /></label>
+              <label>Y<input type="number" min="-240" max="239" placeholder="自动" :value="draft.y ?? ''" @input="updateNumber('y', true, $event)" /></label>
+              <label v-if="draft.kind !== 'ui'">镜像
+                <select v-model="draft.mirror">
+                  <option value="">原图</option>
+                  <option value="x">水平翻转</option>
+                  <option value="y">垂直翻转</option>
+                  <option value="xy">双向翻转</option>
+                </select>
+              </label>
+              <label v-if="draft.kind === 'anim'">次数<input type="number" min="0" max="65535" :value="draft.loops" @input="updateNumber('loops', false, $event)" /></label>
+              <label v-if="draft.kind === 'anim'">停止帧<input type="number" min="-1" :value="draft.stopFrame" @input="updateNumber('stopFrame', false, $event)" /></label>
+              <label v-if="draft.kind === 'anim'">清除帧<input type="number" min="-1" :value="draft.cleanFrame" @input="updateNumber('cleanFrame', false, $event)" /></label>
+              <label v-if="draft.kind === 'anim'"><input type="checkbox" v-model="draft.reportBack" />完成回报</label>
+              <template v-if="draft.kind === 'img'">
+                <label>宽<input type="number" min="0" max="240" :value="draft.width" @input="updateNumber('width', false, $event)" /></label>
+                <label>高<input type="number" min="0" max="240" :value="draft.height" @input="updateNumber('height', false, $event)" /></label>
+              </template>
+              <label v-if="draft.kind === 'ui'">层级
+                <select v-model.number="draft.level">
+                  <option :value="0">动画下层</option>
+                  <option :value="1">动画上层</option>
+                </select>
+              </label>
+              <button @click="build">应用参数</button>
+            </div>
+            <p v-if="draft && draft.kind === 'anim'">X/Y 留空或 -1 表示居中，次数 0 循环，停止帧/清除帧 -1 关闭。叠加动画的底图不随旧画面变化。</p>
+            <p v-else-if="draft && draft.kind === 'img'">扩展的图片指令会加载并显示图片：X/Y 留空沿用配置，宽高 0 保持原始，设置宽高会拉伸缩放。</p>
+            <p v-else-if="draft">显式叠加模式下层级自动置顶；关闭叠加则替换整个画面。旧写法 <code>su:0</code> 仍保留原层级行为。</p>
+            <p v-else>选择上方动画、图片或界面即可调整位置、缩放、镜像和叠加。也可在下方手动输入其它串口指令。</p>
+            <p v-if="cmdError" class="commandError" role="alert">{{ cmdError }}</p>
             <input
               placeholder="例如 sa:0 或 su:0"
               v-model="cmd"
+              @input="draft = null"
+              @change="syncDraft"
               @keydown.enter.prevent="cmd && text && apply()"
             />
             <div class="tools bottom">
@@ -672,7 +887,7 @@ async function transfer(write: boolean) {
               <button :disabled="!cmd || !connected" @click="run(cmd)">
                 立即执行
               </button>
-              <button class="primary" :disabled="!cmd || !text" @click="apply">
+              <button class="primary" :disabled="!cmd || !!cmdError || !text" @click="apply">
                 <Plus />{{ edit === -1 ? "添加到事件" : "更新指令" }}
               </button>
             </div>
@@ -1089,5 +1304,170 @@ h4 {
 .params button {
   background: var(--soft);
   color: var(--accent);
+}
+.resources button.active {
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: var(--soft);
+}
+.commandStudio {
+  display: grid;
+  grid-template-columns: minmax(170px, 224px) minmax(150px, 1fr);
+  gap: 16px;
+  align-items: start;
+  margin: 16px 0 12px;
+}
+.stage {
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.stageTop {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 3px 7px;
+  color: var(--sub);
+  font-size: 10px;
+  letter-spacing: .04em;
+}
+.stageTop b {
+  font-size: 10px;
+  font-weight: 500;
+}
+.stageChecker {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, var(--accent));
+  background-color: color-mix(in srgb, var(--surface) 86%, var(--bg));
+  background-image: linear-gradient(45deg, color-mix(in srgb, var(--line) 32%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--line) 32%, transparent) 75%), linear-gradient(45deg, color-mix(in srgb, var(--line) 32%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--line) 32%, transparent) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+  box-shadow: inset 0 0 0 1px #0002;
+}
+.stageLayer {
+  position: absolute;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: 0 3px 9px #0003;
+}
+.stageLayer:active { cursor: grabbing; }
+.stageLayer:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.stageLayer img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: fill;
+  pointer-events: none;
+}
+.stagePlaceholder {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 4px;
+  color: var(--sub);
+  font-size: 10px;
+  line-height: 1.35;
+}
+.stagePlaceholder span {
+  font-size: 9px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--accent);
+  background: var(--soft);
+}
+.stagePlaceholder strong {
+  font-size: 12px;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.stagePlaceholder small { font-size: 9px; opacity: .85; }
+.ovBadge {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-style: normal;
+  font-size: 9px;
+  color: #fff;
+  background: #087da0;
+  pointer-events: none;
+}
+.stageSide { min-width: 0; }
+.stageSide > strong { font-size: 14px; }
+.dragHint {
+  margin: 6px 0 10px !important;
+  font-size: 12px !important;
+  line-height: 1.6 !important;
+}
+.stageReadout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+.stageReadout span {
+  padding: 4px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.stageReadout b { color: var(--accent); font-size: 12px; }
+.overlayChoice {
+  display: flex !important;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 8px !important;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+  cursor: pointer;
+}
+.overlayChoice input { margin-top: 3px; }
+.overlayChoice span { display: flex; flex-direction: column; gap: 3px; }
+.overlayChoice strong { font-size: 12px; }
+.overlayChoice small { font-size: 11px; color: var(--sub); line-height: 1.45; }
+.modeHint {
+  margin: 0 0 6px !important;
+  padding: 7px 9px;
+  border-left: 2px solid var(--accent);
+  border-radius: 3px;
+  background: var(--soft);
+  font-size: 11px !important;
+}
+.commandFields { margin-top: 12px; }
+.commandFields select { width: auto; min-width: 70px; }
+.params label { font-size: 12px; color: var(--sub); }
+.commandError {
+  color: #bd3d2f !important;
+  background: color-mix(in srgb, #e55 10%, transparent);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 12px !important;
+}
+.dark .commandError { color: #ff9b8c !important; }
+@media (max-width: 900px) {
+  .commandStudio { grid-template-columns: 180px minmax(0, 1fr); gap: 10px; }
 }
 </style>

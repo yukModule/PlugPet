@@ -1,7 +1,7 @@
 {
-  "version": "261207",
+  "version": "261208",
   "hostApi": 2,
-  "htmlSha256": "f5d68500770e5b6c374c6492da217f823a3fedd6be7c53fea8b6c8ebfcf84290",
+  "htmlSha256": "007e3473b93696ef0daef88ab051d5bd24a7261deca166b7f96a1b809e045427",
   "hostSha256": "2921c743ba9c7d9b711833f21d4aec3af3ccd0eee738b70bcaa41ce8fb9df0ff",
-  "firmwareSha256": "2337809f7c0b3f04bd80d8ad114d19b873cb9c4c769e8968238f2aa868b5dca8"
+  "firmwareSha256": "6cab5d175a96ab40265dd7b4fb15cb4f3c9df94120795a0b12325fa388e1db1b"
 }
