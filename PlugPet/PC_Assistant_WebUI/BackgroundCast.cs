@@ -58,7 +58,7 @@ sealed class BackgroundCast {
             keyColor=(bool)b["autoKey"]?-1:Convert.ToInt32(((string)b["color"]).Substring(1),16);
             tolerance=(int)Number(b,"tolerance",0,180);
             feather=(int)Number(b,"feather",0,120);
-            rgba=new byte[240*240*4];
+            if(keyed || overlay)rgba=new byte[240*240*4];
         }
     }
     int BorderColor() {
@@ -85,15 +85,20 @@ sealed class BackgroundCast {
             System.Drawing.Imaging.ImageLockMode.ReadOnly,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         try {Marshal.Copy(data.Scan0,rgba,0,rgba.Length);}
         finally {frame.UnlockBits(data);}
-        if(keyColor<0)keyColor=BorderColor();
-        int r=keyColor>>16,g=(keyColor>>8)&255,b=keyColor&255;
         var mask=new byte[Prefix];
         mask[0]=80;mask[1]=80;mask[2]=65;mask[3]=(byte)(overlay?'1':'0');
-        for(int i=0;i<rgba.Length;i+=4) {
-            int d=Math.Max(Math.Abs(rgba[i+2]-r),Math.Max(Math.Abs(rgba[i+1]-g),Math.Abs(rgba[i]-b)));
-            double weight=d<=tolerance?0:d>=tolerance+feather?1:(double)(d-tolerance)/feather;
-            int a=(int)(rgba[i+3]*weight/85+0.5);
-            mask[4+(i>>4)]|=(byte)(a<<((i>>2&3)*2));
+        if(keyed) {
+            if(keyColor<0)keyColor=BorderColor();
+            int r=keyColor>>16,g=(keyColor>>8)&255,b=keyColor&255;
+            for(int i=0;i<rgba.Length;i+=4) {
+                int d=Math.Max(Math.Abs(rgba[i+2]-r),Math.Max(Math.Abs(rgba[i+1]-g),Math.Abs(rgba[i]-b)));
+                double weight=d<=tolerance?0:d>=tolerance+feather?1:(double)(d-tolerance)/feather;
+                int a=(int)(rgba[i+3]*weight/85+0.5);
+                mask[4+(i>>4)]|=(byte)(a<<((i>>2&3)*2));
+            }
+        } else {
+            // PPA1 overlay without keying: all opaque pixels stay in front.
+            for(int i=4;i<Prefix;i++)mask[i]=0xff;
         }
         output.Write(mask,0,mask.Length);
     }
@@ -179,7 +184,7 @@ sealed class BackgroundCast {
                 }
             } else graphics.DrawImage(src,(float)r.X,(float)r.Y,(float)r.Width,(float)r.Height);
             options.Param[0]=new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality,(long)quality);
-            if(keyed) {graphics.Flush();WriteMask(dst,ms);}
+            if(keyed || overlay) {graphics.Flush();WriteMask(dst,ms);}
             using(var encoded=new MemoryStream()) {
                 dst.Save(encoded,Array.Find(System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders(),c=>c.MimeType=="image/jpeg"),options);
                 encoded.WriteTo(ms);
@@ -330,7 +335,7 @@ sealed class BackgroundCast {
                         seek=0;if(audio&&!held)player.Play();continue;
                     }
                     if(!hold && start-lastPreview>=500) {
-                        int jpegStart=keyed?Prefix:0;
+                        int jpegStart=(keyed || overlay)?Prefix:0;
                         preview=Convert.ToBase64String(data,jpegStart,data.Length-jpegStart);lastPreview=start;
                     }
                     var packet=aes.Seal(data,token);

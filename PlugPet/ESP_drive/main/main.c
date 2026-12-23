@@ -16,6 +16,7 @@
  *   sa:list    打印配置索引与缓存状态
  *   pl:<class>,<num>   预加载资源（class = anim|img|ui）
  *   ul:<class>,<num>   卸载资源；ul:all 卸载全部非常驻资源
+ *   clr:ui|anim|img|all  隐藏当前界面/动画/图片，不卸载缓存或动态组件
  *   cn:ram     查询 PSRAM 占用，应答 "bk:ram,<百分比>"
  *   cn:esp     握手，应答 "bk:esp"（兼容旧写法 "cn esp" -> "bk esp"）
  *   cfg:begin / cfg:data / cfg:end  校验并替换 TF 卡上的 config.txt
@@ -491,6 +492,7 @@ typedef struct {
 typedef enum {
     SYS_CMD_PLAY = 0,
     SYS_CMD_STOP,
+    SYS_CMD_CLEAR,          /* clr:ui|anim|img|all：只隐藏画面，不卸载资源 */
     SYS_CMD_RELOAD,
     SYS_CMD_LIST,
     SYS_CMD_PRELOAD,
@@ -528,8 +530,13 @@ typedef struct {
     int lv;                     /* 0 = 动图下面，1 = 上面 */
     bool res_inverse;           /* ul:n,<class>,<num>：反选卸载 */
     int event_id;               /* [event] 索引 0..EVT_COUNT-1 */
+    uint8_t clear_mask;         /* SYS_CMD_CLEAR：要隐藏的画面层 */
     char ml_raw[SYS_ML_CMD_MAX];/* ml: 原始指令（在 sys_render 里解析/建控件） */
 } sys_cmd_t;
+
+#define CLEAR_MASK_ANIM 0x01u
+#define CLEAR_MASK_IMG  0x02u
+#define CLEAR_MASK_UI   0x04u
 
 /* ============================ 运行时状态 ============================ */
 static esp_lcd_panel_handle_t s_lcd_panel;
@@ -3205,23 +3212,35 @@ static void overlay_hide(void)
     }
 }
 
-/* 显式 ov=0 时替换画面：隐藏旧的静态层，停止旧动画（不卸载缓存）。 */
+/* 选择性地隐藏显示层；缓存、资源索引和动态组件都保留，便于再次显示。 */
+static void composition_clear_mask(uint8_t mask)
+{
+    if (mask & CLEAR_MASK_ANIM) {
+        overlay_hide();
+        if (s_anim_img != NULL) {
+            anim_stop_playing(true);
+        }
+    }
+    if (mask & CLEAR_MASK_UI) {
+        for (int i = 0; i < SYS_MAX_UIS; i++) {
+            if (s_cfg.uis[i].obj != NULL) {
+                lv_obj_add_flag(s_cfg.uis[i].obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+    if (mask & CLEAR_MASK_IMG) {
+        for (int i = 0; i < SYS_MAX_IMAGES; i++) {
+            if (s_cfg.images[i].obj != NULL) {
+                lv_obj_add_flag(s_cfg.images[i].obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+}
+
+/* 显式 ov=0 时替换画面：隐藏旧显示层，停止旧动画（不卸载缓存）。 */
 static void composition_clear(void)
 {
-    overlay_hide();
-    if (s_anim_img != NULL) {
-        anim_stop_playing(true);
-    }
-    for (int i = 0; i < SYS_MAX_UIS; i++) {
-        if (s_cfg.uis[i].obj != NULL) {
-            lv_obj_add_flag(s_cfg.uis[i].obj, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    for (int i = 0; i < SYS_MAX_IMAGES; i++) {
-        if (s_cfg.images[i].obj != NULL) {
-            lv_obj_add_flag(s_cfg.images[i].obj, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
+    composition_clear_mask(CLEAR_MASK_ANIM | CLEAR_MASK_IMG | CLEAR_MASK_UI);
 }
 
 static void ui_show_index(int idx, bool lv_set, int lv, int x, int y,
@@ -6847,6 +6866,13 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
         ui_refresh();
         break;
 
+    case SYS_CMD_CLEAR:
+        composition_clear_mask(cmd->clear_mask);
+        ui_refresh();
+        ESP_LOGI(TAG, "clr: mask=0x%02x (layers hidden; caches kept)",
+                 cmd->clear_mask);
+        break;
+
     case SYS_CMD_PLAY:
         anim_start(cmd, false);
         break;
@@ -7269,6 +7295,7 @@ static void print_help(void)
     network_printf("pl:anim,<n> | pl:img,<n> | pl:ui,<n>       preload resource\n");
     network_printf("pl:img,<n>,<x>,<y>,<w>,<h>,<m>,<ov>       show image (empty x/y=config, w/h=0 original)\n");
     network_printf("ul:anim,<n> | ul:img,<n> | ul:ui,<n> | ul:all   unload (incl. ml)\n");
+    network_printf("clr:ui | clr:anim | clr:img | clr:all    hide layers only (keep caches and ml)\n");
     network_printf("cn:lcd[,safe|fast] -> display stats | cn:ram -> bk:ram,<pct> | cn:esp -> bk:esp | cn:touch -> touch readings\n");
     puts("sd:info | sd:bench | sd:bench,deep");
     network_printf("cfg:read,<offset> | cfg:begin,<size>,<crc32> | cfg:data,<offset>,<hex> | cfg:end (TF text)\n");
@@ -7737,6 +7764,29 @@ static void handle_line(char *line)
         return;
     }
 
+    /* clr:ui|anim|img|all：只隐藏当前显示层，不能用作资源卸载。 */
+    if (ascii_ieq_n(s, "clr:", 4)) {
+        char *arg = trim_ws(s + 4);
+        uint8_t mask = 0;
+        if (ascii_ieq(arg, "ui")) {
+            mask = CLEAR_MASK_UI;
+        } else if (ascii_ieq(arg, "anim")) {
+            mask = CLEAR_MASK_ANIM;
+        } else if (ascii_ieq(arg, "img")) {
+            mask = CLEAR_MASK_IMG;
+        } else if (ascii_ieq(arg, "all")) {
+            mask = CLEAR_MASK_ANIM | CLEAR_MASK_IMG | CLEAR_MASK_UI;
+        } else {
+            ESP_LOGW(TAG, "clr: want clr:ui|anim|img|all");
+            print_help();
+            return;
+        }
+        sys_cmd_t cmd = { .type = SYS_CMD_CLEAR, .clear_mask = mask };
+        queue_cmd(&cmd);
+        ESP_LOGI(TAG, "cmd: clr:%s", arg);
+        return;
+    }
+
     /* ef:<0|1>,<feature>：当前支持 rtc */
     if (ascii_ieq_n(s, "ef:", 3)) {
         char tmp[64];
@@ -7887,6 +7937,11 @@ static bool event_interrupts_anim(int ev_id)
         if (event_cmd_is(ev->actions[i], "sa") ||
             event_cmd_is(ev->actions[i], "ul")) {
             return true;
+        }
+        if (event_cmd_is(ev->actions[i], "clr")) {
+            const char *arg = ev->actions[i] + 4;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (ascii_ieq(arg, "anim") || ascii_ieq(arg, "all")) return true;
         }
     }
     return false;
@@ -8193,6 +8248,7 @@ static bool line_ready_short(void)
            ascii_ieq_n(s_line.buf, "pl:", 3) ||
            ascii_ieq_n(s_line.buf, "ul:", 3) ||
            ascii_ieq_n(s_line.buf, "su:", 3) ||
+           ascii_ieq_n(s_line.buf, "clr:", 4) ||
            ascii_ieq_n(s_line.buf, "ef:", 3) ||
            ascii_ieq_n(s_line.buf, "ev:", 3) ||
            ascii_ieq_n(s_line.buf, "ml:", 3) ||

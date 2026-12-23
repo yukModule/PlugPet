@@ -1,5 +1,6 @@
 /** 画布资源显示指令的结构化编辑模型。命令中的 x/y 是 240×240 屏幕像素。 */
-export type CommandKind = "anim" | "img" | "ui";
+export type CommandKind = "anim" | "img" | "ui" | "clear";
+export type ClearTarget = "ui" | "anim" | "img" | "all";
 
 export interface CommandDraft {
   kind: CommandKind;
@@ -18,9 +19,11 @@ export interface CommandDraft {
   width: number;
   height: number;
   level: 0 | 1;
+  /** 仅 kind=clear：隐藏哪一类画面。不会卸载资源或删除动态组件。 */
+  clearTarget: ClearTarget;
 }
 
-const limits: Record<CommandKind, number> = { anim: 16, img: 8, ui: 8 };
+const limits: Record<Exclude<CommandKind, "clear">, number> = { anim: 16, img: 8, ui: 8 };
 
 export function defaultCommand(
   kind: CommandKind,
@@ -40,6 +43,7 @@ export function defaultCommand(
     width: 0,
     height: 0,
     level: kind === "ui" ? 1 : 0,
+    clearTarget: "all",
   };
 }
 
@@ -62,6 +66,7 @@ function flag(s: string): boolean | null {
  * 不带 ov 的旧指令仍由固件按原有图层规则解释。
  */
 export function buildCommand(d: CommandDraft): string {
+  if (d.kind === "clear") return `clr:${d.clearTarget}`;
   const ov = d.overlay ? "1" : "0";
   if (d.kind === "anim")
     return (
@@ -80,6 +85,14 @@ export function parseCommand(
   raw: string,
 ): { draft: CommandDraft; explicitOverlay: boolean } | null {
   const text = raw.trim();
+  if (/^clr:/i.test(text)) {
+    const target = text.slice(4).trim().toLowerCase();
+    if (!["ui", "anim", "img", "all"].includes(target)) return null;
+    return {
+      draft: { ...defaultCommand("clear", 0), clearTarget: target as ClearTarget },
+      explicitOverlay: false,
+    };
+  }
   if (/^sa:/i.test(text)) {
     const f = text.slice(3).split(",").map((v) => v.trim());
     if (f.length < 1 || f.length > 9) return null;
@@ -198,6 +211,9 @@ export function parseCommand(
 export function rawCommandError(raw: string): string {
   const text = raw.trim();
   if (!text) return "";
+  if (/^clr:/i.test(text)) {
+    return parseCommand(text) ? "" : "清除范围无效，请选择 ui、anim、img 或 all";
+  }
   const anim = /^sa:\d+(?:\D|$)/i.test(text);
   const ui = /^su:\d+(?:\D|$)/i.test(text);
   const image = /^pl:img,\d+,/i.test(text);
@@ -209,6 +225,10 @@ export function rawCommandError(raw: string): string {
 
 /** 检查编辑器草稿，返回错误文本，空串代表有效。 */
 export function draftError(d: CommandDraft): string {
+  if (d.kind === "clear")
+    return ["ui", "anim", "img", "all"].includes(d.clearTarget)
+      ? ""
+      : "清除范围无效";
   if (!Number.isInteger(d.index) || d.index < 0 || d.index >= limits[d.kind])
     return "资源编号超出范围";
   const xy = [d.x, d.y];

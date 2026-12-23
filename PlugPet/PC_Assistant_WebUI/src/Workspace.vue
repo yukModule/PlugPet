@@ -10,6 +10,7 @@ import {
   rawCommandError,
   type CommandDraft,
   type CommandKind,
+  type ClearTarget,
 } from "./commands";
 const media = ref(false);
 import { watch, watchEffect } from "vue";
@@ -191,6 +192,19 @@ function chooseResource(r: { kind: string; id: number }) {
   cmd.value = buildCommand(defaultCommand(r.kind, r.id));
   draft.value = parseCommand(cmd.value)?.draft ?? null;
 }
+function chooseClear(target: ClearTarget) {
+  draft.value = { ...defaultCommand("clear", 0), clearTarget: target };
+  cmd.value = buildCommand(draft.value);
+}
+function clearName(target: ClearTarget) {
+  return target === "ui"
+    ? "全部界面"
+    : target === "anim"
+      ? "动画和叠加快照"
+      : target === "img"
+        ? "全部图片"
+        : "全部画面";
+}
 function updateNumber(
   key: "index" | "x" | "y" | "loops" | "stopFrame" | "cleanFrame" | "width" | "height",
   nullable: boolean,
@@ -219,6 +233,7 @@ const previewSize = computed(() => {
   const d = draft.value;
   const a = previewAsset.value;
   if (!d) return { w: 0, h: 0 };
+  if (d.kind === "clear") return { w: 176, h: 108 };
   if (d.kind === "ui") return { w: 200, h: 140 };
   if (d.kind === "img" && d.width > 0 && d.height > 0)
     return { w: d.width, h: d.height };
@@ -251,7 +266,7 @@ let dragStart:
   | { px: number; py: number; x: number; y: number; scale: number }
   | null = null;
 function startDrag(e: PointerEvent) {
-  if (!draft.value || (e.pointerType === "mouse" && e.button !== 0)) return;
+  if (!draft.value || draft.value.kind === "clear" || (e.pointerType === "mouse" && e.button !== 0)) return;
   const stage = (e.currentTarget as HTMLElement).parentElement;
   if (!stage) return;
   dragStart = {
@@ -444,12 +459,14 @@ function build() {
     return;
   }
   cmd.value = buildCommand(draft.value);
-  status.value = "参数已更新。可在预览中拖动资源调整 X/Y，再添加到事件或立即执行。";
+  status.value = draft.value.kind === "clear"
+    ? "清除指令已更新。它只隐藏画面，不卸载素材缓存或删除动态组件。"
+    : "参数已更新。可在预览中拖动资源调整 X/Y，再添加到事件或立即执行。";
 }
 async function run(line: string) {
   try {
     checkCommand(line);
-    await props.send(line.replace(/^(sa|su|ev|pl|ul|ef|cn),/i, "$1:"));
+    await props.send(line.replace(/^(sa|su|ev|pl|ul|ef|cn|clr),/i, "$1:"));
     status.value = "已发送 " + line;
   } catch (err) {
     status.value = String(err);
@@ -788,6 +805,18 @@ async function transfer(write: boolean) {
                 {{ r.id }} · {{ r.name }}
               </button>
             </div>
+            <div class="clearBar" aria-label="清除当前画面">
+              <span>清除画面</span>
+              <button
+                v-for="t in (['all', 'ui', 'anim', 'img'] as ClearTarget[])"
+                :key="t"
+                :class="{ active: draft?.kind === 'clear' && draft.clearTarget === t }"
+                @click="chooseClear(t)"
+              >
+                {{ clearName(t) }}
+              </button>
+            </div>
+            <p class="clearHint">仅隐藏当前显示内容，保留素材缓存和动态组件，可立即重新显示。</p>
             <div v-if="draft" class="commandStudio">
               <div class="stage" aria-label="240×240 屏幕资源位置预览">
                 <div class="stageTop"><span>ST7789</span><b>240 × 240</b></div>
@@ -797,14 +826,21 @@ async function transfer(write: boolean) {
                     :class="draft.kind"
                     :style="previewStyle"
                     tabindex="0"
-                    :aria-label="`${resourceName(draft.kind, draft.index)}，拖动以调整位置`"
+                    :aria-label="draft.kind === 'clear' ? `${clearName(draft.clearTarget)}预览` : `${resourceName(draft.kind, draft.index)}，拖动以调整位置`"
                     @pointerdown="startDrag"
                     @pointermove="moveDrag"
                     @pointerup="endDrag"
                     @pointercancel="endDrag"
                   >
+                    <template v-if="draft.kind === 'clear'">
+                      <div class="stagePlaceholder">
+                        <span>清除画面</span>
+                        <strong>{{ clearName(draft.clearTarget) }}</strong>
+                        <small>仅清除显示 · 不卸载资源</small>
+                      </div>
+                    </template>
                     <img
-                      v-if="previewAsset && draft.kind !== 'ui'"
+                      v-else-if="previewAsset && draft.kind !== 'ui'"
                       :src="previewAsset.url"
                       :alt="resourceName(draft.kind, draft.index)"
                       :style="{ transform: previewMirror }"
@@ -815,11 +851,17 @@ async function transfer(write: boolean) {
                       <strong>{{ resourceName(draft.kind, draft.index) }}</strong>
                       <small>{{ draft.kind === "ui" ? "示意图 · 界面整体平移" : "示意图 · 打开素材目录可预览首帧" }}</small>
                     </div>
-                    <i v-if="draft.overlay" class="ovBadge">叠加</i>
+                    <i v-if="draft.kind !== 'clear' && draft.overlay" class="ovBadge">叠加</i>
                   </div>
                 </div>
               </div>
               <div class="stageSide">
+                <template v-if="draft.kind === 'clear'">
+                  <strong>清除当前画面</strong>
+                  <p class="dragHint">选择要隐藏的范围。清除后屏幕保留系统底色，不会卸载配置中的资源，也不会删除动态组件。</p>
+                  <p class="modeHint">动画清除会停止播放并同时隐藏冻结的叠加快照；界面和图片可单独清除或再次显示。</p>
+                </template>
+                <template v-else>
                 <strong>画面与位置</strong>
                 <p class="dragHint">拖动预览中的资源，或直接修改数值，X/Y 会实时同步。屏幕坐标原点在左上角。</p>
                 <div class="stageReadout">
@@ -833,6 +875,7 @@ async function transfer(write: boolean) {
                 </label>
                 <p v-if="draft.kind === 'anim' && draft.overlay" class="modeHint">动画叠加会把上一帧画面冻结为背景，再在背景上播放当前动画。</p>
                 <p v-else-if="draft.overlay" class="modeHint">上一画面保留在下面；透明的图片区域可透出下方内容。</p>
+                </template>
               </div>
             </div>
             <div v-if="draft" class="tools params commandFields">
@@ -841,12 +884,23 @@ async function transfer(write: boolean) {
                   <option value="anim">动画</option>
                   <option value="img">图片</option>
                   <option value="ui">界面</option>
+                  <option value="clear">清除画面</option>
                 </select>
               </label>
-              <label>编号<input type="number" min="0" :value="draft.index" @input="updateNumber('index', false, $event)" /></label>
-              <label>X<input type="number" min="-240" max="239" placeholder="自动" :value="draft.x ?? ''" @input="updateNumber('x', true, $event)" /></label>
-              <label>Y<input type="number" min="-240" max="239" placeholder="自动" :value="draft.y ?? ''" @input="updateNumber('y', true, $event)" /></label>
-              <label v-if="draft.kind !== 'ui'">镜像
+              <label v-if="draft.kind === 'clear'">清除范围
+                <select v-model="draft.clearTarget">
+                  <option value="all">全部画面</option>
+                  <option value="ui">全部界面</option>
+                  <option value="anim">动画和叠加快照</option>
+                  <option value="img">全部图片</option>
+                </select>
+              </label>
+              <template v-else>
+                <label>编号<input type="number" min="0" :value="draft.index" @input="updateNumber('index', false, $event)" /></label>
+                <label>X<input type="number" min="-240" max="239" placeholder="自动" :value="draft.x ?? ''" @input="updateNumber('x', true, $event)" /></label>
+                <label>Y<input type="number" min="-240" max="239" placeholder="自动" :value="draft.y ?? ''" @input="updateNumber('y', true, $event)" /></label>
+              </template>
+              <label v-if="draft.kind === 'anim' || draft.kind === 'img'">镜像
                 <select v-model="draft.mirror">
                   <option value="">原图</option>
                   <option value="x">水平翻转</option>
@@ -870,13 +924,14 @@ async function transfer(write: boolean) {
               </label>
               <button @click="build">应用参数</button>
             </div>
-            <p v-if="draft && draft.kind === 'anim'">X/Y 留空或 -1 表示居中，次数 0 循环，停止帧/清除帧 -1 关闭。叠加动画的底图不随旧画面变化。</p>
+            <p v-if="draft && draft.kind === 'clear'">清除指令只隐藏画面：<code>clr:all</code> 清除全部，<code>clr:ui</code> / <code>clr:anim</code> / <code>clr:img</code> 分别清除界面、动画和图片；需要移除缓存请用 <code>ul:</code>。</p>
+            <p v-else-if="draft && draft.kind === 'anim'">X/Y 留空或 -1 表示居中，次数 0 循环，停止帧/清除帧 -1 关闭。叠加动画的底图不随旧画面变化。</p>
             <p v-else-if="draft && draft.kind === 'img'">扩展的图片指令会加载并显示图片：X/Y 留空沿用配置，宽高 0 保持原始，设置宽高会拉伸缩放。</p>
             <p v-else-if="draft">显式叠加模式下层级自动置顶；关闭叠加则替换整个画面。旧写法 <code>su:0</code> 仍保留原层级行为。</p>
             <p v-else>选择上方动画、图片或界面即可调整位置、缩放、镜像和叠加。也可在下方手动输入其它串口指令。</p>
             <p v-if="cmdError" class="commandError" role="alert">{{ cmdError }}</p>
             <input
-              placeholder="例如 sa:0 或 su:0"
+              placeholder="例如 sa:0、su:0 或 clr:all"
               v-model="cmd"
               @input="draft = null"
               @change="syncDraft"
@@ -1309,6 +1364,47 @@ h4 {
   color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
   background: var(--soft);
+}
+.clearBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+.clearBar > span {
+  margin-right: 2px;
+  color: var(--sub);
+  font-size: 12px;
+}
+.clearBar button {
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--sub);
+  background: var(--bg);
+  font-size: 11px;
+  cursor: pointer;
+}
+.clearBar button:hover { color: var(--accent); border-color: var(--accent); }
+.clearBar button.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.clearHint {
+  margin: 6px 0 0 !important;
+  color: var(--sub);
+  font-size: 11px !important;
+  line-height: 1.5;
+}
+.stageLayer.clear {
+  cursor: default;
+  box-shadow: none;
+  outline-color: var(--sub);
+  outline-style: dashed;
+  background: repeating-linear-gradient(135deg, var(--soft) 0 7px, transparent 7px 14px);
 }
 .commandStudio {
   display: grid;

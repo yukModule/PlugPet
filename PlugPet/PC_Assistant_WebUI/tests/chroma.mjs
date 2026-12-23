@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {borderColor,keyFrame} from "../src/chroma.ts";
+import {borderColor,keyFrame,opaqueMask} from "../src/chroma.ts";
 
 test("detect near-solid background inside transparent letterboxing",()=>{
   const pixels=new Uint8ClampedArray(240*240*4);
@@ -18,4 +18,9 @@ test("pack four feather levels, preserve source transparency",()=>{
 test("hard cutoff, no feather or division by zero",()=>{
   const p=new Uint8ClampedArray([0,0,0,255,9,9,9,255,10,10,10,255,11,11,11,255]);
   assert.equal(keyFrame(p,"#000000",10,0)[0],192);
+});
+test("overlay without keying carries a fully opaque 2-bit coverage mask",()=>{
+  const mask=opaqueMask(240*240);
+  assert.equal(mask.length,240*240/4);
+  assert.equal(mask.every(v=>v===0xff),true);
 });

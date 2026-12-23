@@ -89,3 +89,22 @@ test("原始输入只对格式错误的显示指令报错，保留普通命令�
     assert.equal(rawCommandError(raw), "", raw);
   }
 });
+
+test("清除画面指令：范围往返、大小写与空白、非法值与普通命令区分", () => {
+  for (const target of ["ui", "anim", "img", "all"]) {
+    const d = { ...defaultCommand("clear", 0), clearTarget: target };
+    assert.equal(buildCommand(d), `clr:${target}`);
+    const p = parseCommand(` CLR:${target.toUpperCase()} `);
+    assert.ok(p);
+    assert.deepEqual(p.draft, d);
+    assert.equal(p.explicitOverlay, false);
+    assert.equal(draftError(d), "");
+    assert.equal(rawCommandError(`clr:${target}`), "");
+  }
+  assert.equal(parseCommand("clr:"), null);
+  assert.equal(parseCommand("clr:everything"), null);
+  assert.equal(parseCommand("clr:all,extra"), null);
+  assert.match(rawCommandError("clr:everything"), /清除范围无效/);
+  assert.match(draftError({ ...defaultCommand("clear", 0), clearTarget: "screen" }), /清除范围无效/);
+  assert.equal(rawCommandError("clr"), "");
+});

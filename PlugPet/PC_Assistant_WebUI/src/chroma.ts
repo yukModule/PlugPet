@@ -34,3 +34,10 @@ export function keyFrame(p: Uint8ClampedArray, color: string, tolerance: number,
   }
   return mask;
 }
+
+// PPA1 is also the overlay transport when no chroma keying is requested:
+// a full-coverage mask keeps every foreground pixel and preserves the desktop
+// beneath it (the desktop is visible again as soon as casting stops).
+export function opaqueMask(pixelCount: number) {
+  return new Uint8Array(Math.ceil(pixelCount / 4)).fill(0xff);
+}
