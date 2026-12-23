@@ -83,6 +83,7 @@ test(
       const bin = await bundle();
       assert.equal(bin.status,200);
       assert.deepEqual(Buffer.from(await bin.arrayBuffer()),readFileSync(join(root,"ESP_Firmware/firmware.bin")));
+      assert.equal(JSON.parse(readFileSync(join(root,"manifest.json"),"utf8")).hostApi,2);
       writeFileSync(join(root,"manifest.json"),'{"firmwareSha256":"bad"}');
       assert.equal((await bundle()).status,400);
       const cast = {op: "backgroundCast", action: "status"};
@@ -90,6 +91,11 @@ test(
       assert.equal((await post(cast, "https://example.com")).status, 403);
       assert.equal((await (await post(cast)).json()).running, false);
       assert.equal((await post({...cast, action:"start", ip:"invalid"})).status, 400);
+      const pageState = await (await post({op:"webUpdate",action:"status"})).json();
+      assert.equal(pageState.staged, "");
+      assert.equal(pageState.canApply, true);
+      assert.equal((await post({op:"webUpdate",action:"apply",version:"999999"})).status,400);
+      assert.equal((await post({op:"webUpdate",action:"prepare",tag:"not-a-release"})).status,400);
       assert.equal((await post({ op: "ports" })).status, 200);
       assert.equal(
         (await post({ op: "parameters", name: "../config" })).status,

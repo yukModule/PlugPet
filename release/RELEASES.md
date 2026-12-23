@@ -30,8 +30,8 @@ GitHub 自动生成的 Source code 是源码。更新前备份自定义配置和
 
 ## WebUI 热更新（261202 起）
 
-首次请完整解压新版并重启 Start_WebUI.bat。旧版宿主不支持页面替换。在本机 127.0.0.1 打开「网络与系统 → WebUI 更新」，选择通道，检查版本。保存项目并断开设备，停止后台投屏后再更新。仅替换 PC_Assistant.html，不改动设备固件、用户配置、工程或插件。服务程序有不兼容变化时需下载完整包。
+首次请完整解压新版并重启 Start_WebUI.bat。旧版宿主不支持页面替换。本机 127.0.0.1 页面启动后会自动检查 GitHub 发布并在后台拉取、校验新版页面，页面保持原样；本页空闲且未连接设备、未烧录、未运行后台投屏时自动替换并刷新，也可在「网络与系统 → WebUI 更新」手动点击更新。自动安装可在卡片关闭，手动更新前仍提示保存项目。仅替换 PC_Assistant.html，不改动设备固件、用户配置、工程或插件。服务程序有不兼容变化时需下载完整包；`hostApi` 2 的页面与预下载协议需要同版 `PlugPetWeb.exe`，旧宿主仍支持旧页面的手动更新。
 
 服务将旧页面备份为 PC_Assistant.html.bak。新页面 45 秒内没有确认启动时，正在运行的服务会恢复备份，刷新浏览器即可。正常启动后也可在更新卡片中恢复上一版。服务意外退出时，可关闭服务后手动将备份复制回 PC_Assistant.html。
 
-发布前更新 ESP_drive 和 PC_Assistant_WebUI 同级的 VERSION 文件。先构建宿主和固件，再构建 WebUI 并运行 node publish.mjs。将 release/manifest.json 与 HTML 一同提交，确保标签下的 HTML 和清单采用 LF 换行。把 manifest.json 原样作为 Release 附件与完整包、firmware.bin 同时上传。服务会比对 GitHub 附件摘要与标签下的清单，再按清单校验页面。破坏兼容性的服务变化必须递增 hostApi。预览通道选择最新可用版本，正式版同号优先。
+发布前更新 PlugPet/VERSION。先构建宿主和固件，再构建 WebUI 并运行 node publish.mjs。将 release/manifest.json 与 HTML 一同提交，确保标签下的 HTML 和清单采用 LF 换行。把 manifest.json 原样作为 Release 附件与完整包、firmware.bin 同时上传。服务会比对 GitHub 附件摘要与标签下的清单，再按清单校验页面。破坏兼容性的服务变化必须递增 hostApi（当前 2）。预览通道选择最新可用版本，正式版同号优先。

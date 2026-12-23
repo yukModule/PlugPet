@@ -2,7 +2,7 @@
 import appIcon from "../../PC_Assistant/app/plugpet.ico?inline";
 import { onMounted } from "vue";
 import { initUpdate, available, version as webVersion } from "./webUpdate";
-onMounted(initUpdate);
+onMounted(() => initUpdate(() => connected.value || busy.value || transfer.value));
 import Network from "./Network.vue";
 import Cast from "./Cast.vue";
 import { PanelLeft, MonitorPlay, Wifi } from "lucide-vue-next";

@@ -1,4 +1,4 @@
-type Release = {
+export type Release = {
   tag_name: string; draft: boolean; prerelease: boolean; published_at: string;
   assets: {name: string; size: number; digest: string}[];
 };
