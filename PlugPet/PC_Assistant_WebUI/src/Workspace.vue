@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, computed } from "vue";
 import Media from "./Media.vue";
+import UiPreview from "./UiPreview.vue";
 import { decodeEspimg } from "./media";
+import { parseUiDescription, sceneAssetPaths } from "./uiScene";
 import {
   buildCommand,
   defaultCommand,
@@ -138,14 +140,20 @@ const draft = ref<CommandDraft | null>(null);
 const cmdError = computed(() =>
   draft.value ? draftError(draft.value) : rawCommandError(cmd.value),
 );
-const previewAssets = ref<
-  Record<string, { url: string; w: number; h: number }>
->({});
+type PreviewPicture = { url: string; w: number; h: number };
+type PreviewUi = { text: string; missing: string[]; error: string; dynamic: boolean };
+const previewAssets = ref<Record<string, PreviewPicture>>({});
+const uiPreviews = ref<Record<string, PreviewUi>>({});
+const uiAssets = ref<Record<string, PreviewPicture>>({});
+const previewLoading = ref(false);
 let previewGeneration = 0;
 const previewKey = computed(() =>
   draft.value ? draft.value.kind + ":" + draft.value.index : "",
 );
 const previewAsset = computed(() => previewAssets.value[previewKey.value]);
+const previewUi = computed(() =>
+  draft.value?.kind === "ui" ? uiPreviews.value["ui:" + draft.value.index] : undefined,
+);
 const info = [
   "松开时立即执行",
   "按下时立即执行",
@@ -234,7 +242,7 @@ const previewSize = computed(() => {
   const a = previewAsset.value;
   if (!d) return { w: 0, h: 0 };
   if (d.kind === "clear") return { w: 176, h: 108 };
-  if (d.kind === "ui") return { w: 200, h: 140 };
+  if (d.kind === "ui") return previewUi.value && !previewUi.value.error ? { w: 240, h: 240 } : { w: 200, h: 140 };
   if (d.kind === "img" && d.width > 0 && d.height > 0)
     return { w: d.width, h: d.height };
   return a ? { w: a.w, h: a.h } : { w: 120, h: 80 };
@@ -307,34 +315,82 @@ function previewPath(r: {
     const prefix = r.prefix || dir.split("/").pop() || "";
     return (dir + "/" + prefix + "_" + (Number(r.start || 0) || 0) + ".espimg").toLowerCase();
   }
+  if (r.kind === "ui") return dir.toLowerCase();
   return "";
 }
 async function readPreviews(raw: string, files: File[]) {
   const generation = ++previewGeneration;
-  const assets: Record<string, { url: string; w: number; h: number }> = {};
+  previewAssets.value = {};
+  uiPreviews.value = {};
+  uiAssets.value = {};
+  previewLoading.value = true;
+  const assets: Record<string, PreviewPicture> = {};
+  const uiDocs: Record<string, PreviewUi> = {};
+  const images: Record<string, PreviewPicture> = {};
   const byPath = new Map(
     files.map((f) => [f.webkitRelativePath.split("/").slice(1).join("/").toLowerCase(), f]),
   );
-  for (const r of parseConfig(raw).resources) {
-    if (r.kind === "ui") continue;
-    const file = byPath.get(previewPath(r));
-    if (!file || file.size > 2_000_000) continue;
-    try {
-      const image = decodeEspimg(new Uint8Array(await file.arrayBuffer()));
-      const canvas = document.createElement("canvas");
-      canvas.width = image.w;
-      canvas.height = image.h;
-      canvas.getContext("2d")!.putImageData(new ImageData(image.rgba, image.w, image.h), 0, 0);
-      assets[r.kind + ":" + r.id] = {
-        url: canvas.toDataURL("image/png"),
-        w: image.w,
-        h: image.h,
-      };
-    } catch {
-      /* 单张预览解码失败不阻止目录加载；舞台会显示示意图。 */
+  const decoded = new Map<string, PreviewPicture | undefined>();
+  const decode = async (path: string) => {
+    const key = path.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+    if (decoded.has(key)) return decoded.get(key);
+    let picture: PreviewPicture | undefined;
+    const file = byPath.get(key);
+    if (file && file.size <= 2_000_000) {
+      try {
+        const image = decodeEspimg(new Uint8Array(await file.arrayBuffer()));
+        const canvas = document.createElement("canvas");
+        canvas.width = image.w;
+        canvas.height = image.h;
+        canvas.getContext("2d")!.putImageData(new ImageData(image.rgba, image.w, image.h), 0, 0);
+        picture = { url: canvas.toDataURL("image/png"), w: image.w, h: image.h };
+      } catch {
+        /* 单张解码失败不阻止目录加载；舞台对应位置不绘制或回退示意图。 */
+      }
     }
+    decoded.set(key, picture);
+    return picture;
+  };
+  try {
+    for (const r of parseConfig(raw).resources) {
+      if (r.kind === "anim" || r.kind === "img") {
+        const picture = await decode(previewPath(r));
+        if (picture) assets[r.kind + ":" + r.id] = picture;
+        continue;
+      }
+      if (r.kind !== "ui") continue;
+      const key = r.kind + ":" + r.id;
+      const file = byPath.get(previewPath(r));
+      if (!file) {
+        uiDocs[key] = { text: "", missing: [], dynamic: false, error: "未找到界面文件，无法显示实际画面" };
+        continue;
+      }
+      if (file.size > 1_000_000) {
+        uiDocs[key] = { text: "", missing: [], dynamic: false, error: "界面文件过大，未载入预览" };
+        continue;
+      }
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+        const scene = parseUiDescription(text);
+        const missing: string[] = [];
+        for (const path of sceneAssetPaths(text)) {
+          const picture = await decode(path);
+          if (picture) images[path] = picture;
+          else missing.push(path);
+        }
+        uiDocs[key] = { text, missing, dynamic: scene.dynamic, error: "" };
+      } catch (err) {
+        uiDocs[key] = { text: "", missing: [], dynamic: false, error: "界面文件读取失败：" + String(err) };
+      }
+    }
+    if (generation === previewGeneration) {
+      previewAssets.value = assets;
+      uiPreviews.value = uiDocs;
+      uiAssets.value = images;
+    }
+  } finally {
+    if (generation === previewGeneration) previewLoading.value = false;
   }
-  if (generation === previewGeneration) previewAssets.value = assets;
 }
 function replace(raw: string, name: string, files?: File[]) {
   parseConfig(raw);
@@ -346,6 +402,11 @@ function replace(raw: string, name: string, files?: File[]) {
     return;
   original = raw;
   inspection.value = files ? inspectFiles(raw, files) : "";
+  previewGeneration++;
+  previewAssets.value = {};
+  uiPreviews.value = {};
+  uiAssets.value = {};
+  previewLoading.value = false;
   text.value = raw;
   source.value = name;
   index.value = 0;
@@ -420,10 +481,6 @@ async function open(e: Event) {
       el === folder.value ? files : undefined,
     );
     if (el === folder.value) void readPreviews(raw, files);
-    else {
-      previewGeneration++;
-      previewAssets.value = {};
-    }
   } catch (err) {
     status.value = String(err);
   }
@@ -839,6 +896,11 @@ async function transfer(write: boolean) {
                         <small>仅清除显示 · 不卸载资源</small>
                       </div>
                     </template>
+                    <UiPreview
+                      v-else-if="draft.kind === 'ui' && previewUi && !previewUi.error"
+                      :description="previewUi.text"
+                      :assets="uiAssets"
+                    />
                     <img
                       v-else-if="previewAsset && draft.kind !== 'ui'"
                       :src="previewAsset.url"
@@ -849,7 +911,10 @@ async function transfer(write: boolean) {
                     <div v-else class="stagePlaceholder" :style="{ transform: previewMirror }">
                       <span>{{ draft.kind === "ui" ? "界面" : draft.kind === "img" ? "图片" : "动画" }}</span>
                       <strong>{{ resourceName(draft.kind, draft.index) }}</strong>
-                      <small>{{ draft.kind === "ui" ? "示意图 · 界面整体平移" : "示意图 · 打开素材目录可预览首帧" }}</small>
+                      <small v-if="draft.kind === 'ui' && previewLoading">正在读取实际界面与图片素材…</small>
+                      <small v-else-if="draft.kind === 'ui' && previewUi?.error">{{ previewUi.error }}</small>
+                      <small v-else-if="draft.kind === 'ui'">示意图 · 打开素材目录可加载实际画面</small>
+                      <small v-else>示意图 · 打开素材目录可预览首帧</small>
                     </div>
                     <i v-if="draft.kind !== 'clear' && draft.overlay" class="ovBadge">叠加</i>
                   </div>
@@ -869,6 +934,10 @@ async function transfer(write: boolean) {
                   <span>Y <b>{{ previewPos.y }}</b></span>
                   <span>尺寸 <b>{{ previewSize.w }} × {{ previewSize.h }}</b></span>
                 </div>
+                <p v-if="draft.kind === 'ui' && previewUi && !previewUi.error" class="modeHint previewSource">
+                  已按实际界面素材绘制<template v-if="previewUi.dynamic">，实时信号与时钟为示意值</template>。
+                  <span v-if="previewUi.missing.length">缺少图片：{{ previewUi.missing.join("、") }}</span>
+                </p>
                 <label class="overlayChoice">
                   <input type="checkbox" v-model="draft.overlay" />
                   <span><strong>叠加显示</strong><small>保留上一画面，把当前内容显示在最前；关闭则替换上一画面。</small></span>
@@ -1552,6 +1621,17 @@ h4 {
   background: var(--soft);
   font-size: 11px !important;
 }
+.previewSource {
+  margin-top: 2px !important;
+  color: var(--sub);
+}
+.previewSource span {
+  display: block;
+  margin-top: 3px;
+  color: #b05a00;
+  overflow-wrap: anywhere;
+}
+.dark .previewSource span { color: #ffba7c; }
 .commandFields { margin-top: 12px; }
 .commandFields select { width: auto; min-width: 70px; }
 .params label { font-size: 12px; color: var(--sub); }

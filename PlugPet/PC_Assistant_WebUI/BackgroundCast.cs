@@ -21,7 +21,7 @@ sealed class BackgroundCast {
     bool live { get { return source=="screen" || source=="camera"; } }
     Window indicator;
     readonly int fps,quality;
-    readonly bool keyed,overlay;
+    readonly bool keyed;
     readonly int tolerance,feather;
     int keyColor;
     byte[] rgba;
@@ -53,12 +53,11 @@ sealed class BackgroundCast {
         fill=(bool)b["fill"];
         loop=(bool)b["loop"];
         keyed=b.ContainsKey("keying") && (bool)b["keying"];
-        overlay=b.ContainsKey("overlay") && (bool)b["overlay"];
         if(keyed) {
             keyColor=(bool)b["autoKey"]?-1:Convert.ToInt32(((string)b["color"]).Substring(1),16);
             tolerance=(int)Number(b,"tolerance",0,180);
             feather=(int)Number(b,"feather",0,120);
-            if(keyed || overlay)rgba=new byte[240*240*4];
+            rgba=new byte[240*240*4];
         }
     }
     int BorderColor() {
@@ -86,7 +85,7 @@ sealed class BackgroundCast {
         try {Marshal.Copy(data.Scan0,rgba,0,rgba.Length);}
         finally {frame.UnlockBits(data);}
         var mask=new byte[Prefix];
-        mask[0]=80;mask[1]=80;mask[2]=65;mask[3]=(byte)(overlay?'1':'0');
+        mask[0]=80;mask[1]=80;mask[2]=65;mask[3]=48;
         if(keyed) {
             if(keyColor<0)keyColor=BorderColor();
             int r=keyColor>>16,g=(keyColor>>8)&255,b=keyColor&255;
@@ -96,9 +95,6 @@ sealed class BackgroundCast {
                 int a=(int)(rgba[i+3]*weight/85+0.5);
                 mask[4+(i>>4)]|=(byte)(a<<((i>>2&3)*2));
             }
-        } else {
-            // PPA1 overlay without keying: all opaque pixels stay in front.
-            for(int i=4;i<Prefix;i++)mask[i]=0xff;
         }
         output.Write(mask,0,mask.Length);
     }
@@ -184,7 +180,7 @@ sealed class BackgroundCast {
                 }
             } else graphics.DrawImage(src,(float)r.X,(float)r.Y,(float)r.Width,(float)r.Height);
             options.Param[0]=new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality,(long)quality);
-            if(keyed || overlay) {graphics.Flush();WriteMask(dst,ms);}
+            if(keyed) {graphics.Flush();WriteMask(dst,ms);}
             using(var encoded=new MemoryStream()) {
                 dst.Save(encoded,Array.Find(System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders(),c=>c.MimeType=="image/jpeg"),options);
                 encoded.WriteTo(ms);
@@ -335,7 +331,7 @@ sealed class BackgroundCast {
                         seek=0;if(audio&&!held)player.Play();continue;
                     }
                     if(!hold && start-lastPreview>=500) {
-                        int jpegStart=(keyed || overlay)?Prefix:0;
+                        int jpegStart=keyed?Prefix:0;
                         preview=Convert.ToBase64String(data,jpegStart,data.Length-jpegStart);lastPreview=start;
                     }
                     var packet=aes.Seal(data,token);

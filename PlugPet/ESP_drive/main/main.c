@@ -6965,7 +6965,7 @@ static void render_task(void *arg)
     system_reload();
 
     while (true) {
-        if (network_cast(display_pixels, s_lcd_fb)) {
+        if (network_cast(display_pixels)) {
             casting=true;
             render_alive=true;
             network_cast_wait(10);
