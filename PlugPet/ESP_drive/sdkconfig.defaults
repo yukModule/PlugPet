@@ -18,6 +18,8 @@ CONFIG_FREERTOS_HZ=1000
 # FATFS：支持长文件名（config.txt 其实 8.3 也够，留给后续配置文件用）
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=255
+# 流式索引在 f_readdir 后读取卷窗口里的短目录项（FATFS 非 TINY 配置）。
+CONFIG_FATFS_PER_FILE_CACHE=y
 
 # LVGL 8.4（组件管理器 lvgl/lvgl）：精简配置
 # 使用 Kconfig 而不是 lv_conf.h；RGB565 + 字节交换，匹配 ST7789 帧缓冲
