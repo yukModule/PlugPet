@@ -5812,6 +5812,14 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         /* 在任何缓存替换前拍下当前画面；新动画就绪后才冻结并显示。 */
         captured_overlay = overlay_capture();
     }
+    if (cmd->overlay_set && !cmd->overlay) {
+        /*
+         * 显式替换先隐藏旧层并停止旧播放。anim_stop_playing() 会释放流式/
+         * 紧凑缓存的乒乓缓冲，必须在下面为新动画准备缓冲之前完成，否则会把
+         * 刚解出的首帧一起释放，动画就停在第一帧。
+         */
+        composition_clear();
+    }
 
     /* 播放优先：放弃其它动画的后台预加载，避免内存/时间互相挤占 */
     if (s_anim_job.active && (s_anim_job.streaming || s_anim_job.idx != idx)) {
@@ -5893,11 +5901,6 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
             fill_frame_dsc_from(active, i);
         }
     }
-    if (cmd->overlay_set && !cmd->overlay) {
-        /* 先停止旧动画并隐藏旧层，再写入新播放状态（避免清掉刚设的 active）。 */
-        composition_clear();
-    }
-
     s_anim_frame_count = total_frames;
     s_cur_anim = idx;
     s_cur_frame = 0;
