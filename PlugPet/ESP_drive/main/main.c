@@ -4478,7 +4478,11 @@ static void anim_raw_close(anim_load_job_t *j)
     j->raw = false;
 }
 
-/* f_readdir() 返回后窗口里还保留着刚返回的短目录项；按 8.3 名和大小定位它。 */
+/*
+ * f_readdir() 返回后，窗口通常还保留着刚返回的短目录项。目录跨簇时
+ * dir_next() 会读取 FAT 覆盖窗口，这时由调用方用 f_open() 从文件对象
+ * 取得起始簇，避免每帧因查找不到目录项而退回逐帧扫描整个目录。
+ */
 static bool anim_dir_read_entry(const FATFS *fs, const FILINFO *info,
                                 uint32_t *cluster, uint32_t *size)
 {
@@ -4553,12 +4557,14 @@ static bool anim_stream_index_ensure(int idx)
     uint32_t *sizes = calloc((size_t)a->frames, sizeof(*sizes));
     FF_DIR *dir = calloc(1, sizeof(*dir));
     FILINFO *info = calloc(1, sizeof(*info));
+    FIL *entry = calloc(1, sizeof(*entry));
     if (first == NULL || sizes == NULL || dir == NULL || info == NULL ||
-        f_opendir(dir, dir_path) != FR_OK) {
+        entry == NULL || f_opendir(dir, dir_path) != FR_OK) {
         free(first);
         free(sizes);
         free(dir);
         free(info);
+        free(entry);
         return false;
     }
     FATFS *fs = dir->obj.fs;
@@ -4590,7 +4596,16 @@ static bool anim_stream_index_ensure(int idx)
         }
         uint32_t cluster, size;
         if (!anim_dir_read_entry(fs, info, &cluster, &size)) {
-            continue;
+            char file_path[sizeof(dir_path) + FF_LFN_BUF + 2];
+            int file_len = snprintf(file_path, sizeof(file_path), "%s/%s",
+                                    dir_path, info->fname);
+            if (file_len <= 0 || file_len >= (int)sizeof(file_path) ||
+                f_open(entry, file_path, FA_READ) != FR_OK) {
+                continue;
+            }
+            cluster = entry->obj.sclust;
+            size = (uint32_t)info->fsize;
+            f_close(entry);
         }
         if (cluster < 2 || size <= IMG_HEADER_SIZE ||
             size > IMG_MAX_DATA_SIZE + IMG_HEADER_SIZE) {
@@ -4603,6 +4618,7 @@ static bool anim_stream_index_ensure(int idx)
     f_closedir(dir);
     free(dir);
     free(info);
+    free(entry);
     if (fs == NULL || fs->fs_type != FS_FAT32 || found != a->frames) {
         ESP_LOGW(TAG, "stream index [%d]: found %d/%d frame file(s)",
                  idx, found, a->frames);
