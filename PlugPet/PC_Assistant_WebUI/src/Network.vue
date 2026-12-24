@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import {version as webVersion, available, channel as webChannel, working, note as updateNote, install, checkUpdate, hasBackup, releases, autoInstall as webAutoInstall, setWebAutoInstall} from "./webUpdate";
-import Files from "./Files.vue";
 import { listReleases, type Release } from "./releases";
 import { selectFirmwareRelease, tagVersion, deviceFirmwareVersion } from "./updateSelection";
 import { isIdle } from "./activity";
 import { bridge, localHost } from "./bridge";
 import { ref, computed, watch, onUnmounted, onMounted } from "vue";
-import { Download, HardDrive, Wifi, Monitor, ArrowUp, Clock3, UploadCloud, RefreshCw, Usb } from "lucide-vue-next";
+import { Wifi, Monitor, ArrowUp, Clock3, UploadCloud, RefreshCw, Usb } from "lucide-vue-next";
 const props = defineProps<{
-  backupStatus: string;
   transferring: boolean;
   portName: string;
   wireless: boolean;
@@ -17,7 +15,7 @@ const props = defineProps<{
   connected: boolean;
   send: (s: string) => Promise<void>;
 }>();
-defineEmits(["backup", "connect", "wireless", "disconnect"]);
+defineEmits(["connect", "wireless", "disconnect"]);
 const searching = ref(false),
   devices = ref<{ ip: string; id: string }[]>([]);
 async function discover() {
@@ -197,7 +195,6 @@ const root = ref<HTMLElement>();
 const tabs = [
   { id:"connect", title:"设备连接", icon:Wifi },
   { id:"display", title:"显示与时间", icon:Monitor },
-  { id:"storage", title:"备份与存储", icon:HardDrive },
   { id:"ota", title:"固件升级", icon:UploadCloud },
   { id:"web", title:"WebUI 更新", icon:RefreshCw },
 ];
@@ -862,27 +859,6 @@ async function flashUsb() {
               {{ state[8] === "1" ? "网络已校时" : "尚未网络同步" }}
             </fieldset>
           </section>
-      </div>
-      <div v-show="tab==='storage'" class="stack">
-        <section class="backup">
-          <div>
-            <h3><Download />设备配置备份</h3>
-            <p>通过 UART 或 Wi-Fi 从设备读取 config.txt，包含触摸事件、阈值和资源索引。不会修改工作区草稿，也不包含素材或 Wi-Fi 密码。</p>
-            <small role="status">{{ transferring ? backupStatus : !connected ? "请先连接设备" : backupStatus || "保存为 device-backup.txt" }}</small>
-          </div>
-          <button class="primary" :disabled="!connected || transferring || busy || uploading || flashing" @click="$emit('backup')">
-            <Download />{{ transferring ? "读取中…" : "备份设备配置" }}
-          </button>
-        </section>
-        <div :inert="transferring">
-          <Files v-if="wireless && supportsFiles" :ip="ip" />
-      <p v-else-if="wireless">请升级设备固件以启用无线 TF 卡和 Monitor。</p>
-          <section v-else>
-            <h3><HardDrive />TF 卡资源</h3>
-            <p>通过 Wi-Fi 浏览和同步素材，配置文件单独读写。使用读卡器时可在工作区直接写卡。</p>
-            <button @click="jump('connect')">前往设备连接</button>
-          </section>
-        </div>
       </div>
       <div v-show="tab==='ota'" class="columns">
         <section class="ota" data-section="ota">

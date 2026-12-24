@@ -84,6 +84,13 @@ export function storage(call: Call, signal: AbortSignal) {
       throw Error("下载校验失败");
     return data;
   }
+  async function stat(path: string) {
+    const reply = dec.decode(await request("C", path)).trim();
+    if (reply === "MISS") return null;
+    const match = /^(\d+) ([0-9a-f]{8})$/.exec(reply);
+    if (!match) throw Error("文件信息异常 · " + path);
+    return { size: Number(match[1]), sum: match[2] };
+  }
   async function upload(
     path: string,
     file: Blob,
@@ -113,7 +120,7 @@ export function storage(call: Call, signal: AbortSignal) {
       throw Error("写入后校验失败");
     return true;
   }
-  return { list, upload, download };
+  return { list, upload, download, stat };
 }
 
 // Direct card writes use the same resource allowlist as the Wi-Fi file API.

@@ -4,8 +4,9 @@ import { onMounted } from "vue";
 import { initUpdate, available, version as webVersion } from "./webUpdate";
 onMounted(() => initUpdate(() => connected.value || busy.value || transfer.value));
 import Network from "./Network.vue";
+import Storage from "./Storage.vue";
 import Cast from "./Cast.vue";
-import { PanelLeft, MonitorPlay, Wifi } from "lucide-vue-next";
+import { PanelLeft, MonitorPlay, Wifi, HardDrive } from "lucide-vue-next";
 import { ref, computed, watch, nextTick, onUnmounted } from "vue";
 import {
   Grid2X2,
@@ -811,6 +812,7 @@ function menuKey(e: KeyboardEvent) {
 const manager = ref<InstanceType<typeof PluginManager>>();
 const network = ref<InstanceType<typeof Network>>();
 const ntpActive = ref(false);
+const firmwareVersion = ref("");
 const collapsed = ref(false);
 try { collapsed.value = localStorage.getItem("plugpet.compact") === "1"; } catch {}
 watch(collapsed, value => {
@@ -822,6 +824,7 @@ const destinations = [
   { key: "工作区", label: "工作区", icon: Layers },
   { key: "插件管理", label: "插件管理", icon: Puzzle },
   { key: "网络与系统", label: "网络与系统", icon: Wifi },
+  { key: "备份与储存", label: "备份与储存", icon: HardDrive },
   { key: "无线投屏", label: "无线投屏", icon: MonitorPlay },
   { key: "设备串口", label: "串口终端", icon: Terminal },
 ];
@@ -1664,6 +1667,7 @@ function log(s: string) {
     network.value?.receive(s);
     if (s.startsWith("net:state,") || s === "net:time,sntp") {
       ntpActive.value = s === "net:time,sntp" || s.split(",")[8] === "1";
+      if (s.startsWith("net:state,")) firmwareVersion.value = s.split(",")[10] || "";
       if (ntpActive.value) clockStatus.value = "已使用网络时间";
     }
   }
@@ -2710,7 +2714,8 @@ async function connect(com = "", ip = "") {
       </div>
     </div>
     <Cast v-if="panel === '无线投屏'" :ip="shared.startsWith('Wi-Fi ') ? shared.slice(6) : ''" @network="navigate('网络与系统'); nextTick(() => network?.jump('connect'))" />
-    <Network :backup-status="backupStatus" :transferring="transfer" @backup="backupDevice" :port-name="shared" :wireless="shared.startsWith('Wi-Fi ')" :busy="busy" @wireless="connect('', $event)" @disconnect="connect()" ref="network" v-show="panel === '网络与系统'" :visible="panel === '网络与系统'"
+    <Storage :backup-status="backupStatus" :transferring="transfer" :busy="busy" :visible="panel === '备份与储存'" :connected="connected" :wifi-ip="shared.startsWith('Wi-Fi ') ? shared.slice(6) : ''" :wireless="shared.startsWith('Wi-Fi ')" :firmware="firmwareVersion" @backup="backupDevice" @network="navigate('网络与系统'); nextTick(() => network?.jump('connect'))" v-show="panel === '备份与储存'" />
+    <Network :transferring="transfer" :port-name="shared" :wireless="shared.startsWith('Wi-Fi ')" :busy="busy" @wireless="connect('', $event)" @disconnect="connect()" ref="network" v-show="panel === '网络与系统'" :visible="panel === '网络与系统'"
       :connected="connected" :send="send" @connect="requestConnection" />
     <div v-if="panel === '设备串口'" class="modal toolPage serialPage">
       <div class="portCard">

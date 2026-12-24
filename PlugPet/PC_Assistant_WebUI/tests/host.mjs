@@ -83,7 +83,20 @@ test(
       const bin = await bundle();
       assert.equal(bin.status,200);
       assert.deepEqual(Buffer.from(await bin.arrayBuffer()),readFileSync(join(root,"ESP_Firmware/firmware.bin")));
-      assert.equal(JSON.parse(readFileSync(join(root,"manifest.json"),"utf8")).hostApi,2);
+      assert.equal(JSON.parse(readFileSync(join(root,"manifest.json"),"utf8")).hostApi,3);
+      mkdirSync(join(root,"sdcard/anim/a"),{recursive:true});
+      writeFileSync(join(root,"sdcard/config.txt"),"# test");
+      writeFileSync(join(root,"sdcard/anim/a/1.espimg"),"123456789");
+      const scan = await (await post({op:"sdcardScan"})).json();
+      assert.deepEqual(scan.files,[
+        {path:"anim/a/1.espimg",size:9},
+        {path:"config.txt",size:6},
+      ]);
+      const checksums = await (await post({op:"sdcardCrc",paths:["anim/a/1.espimg","config.txt"]})).json();
+      assert.deepEqual(checksums.files.map(row=>[row.path,row.crc.length]),[["anim/a/1.espimg",8],["config.txt",8]]);
+      assert.equal(checksums.files[0].crc,"cbf43926");
+      assert.equal((await post({op:"sdcardCrc",paths:["../manifest.json"]})).status,400);
+      assert.equal((await post({op:"sdcardCrc",paths:["anim/missing.espimg"]})).status,400);
       writeFileSync(join(root,"manifest.json"),'{"firmwareSha256":"bad"}');
       assert.equal((await bundle()).status,400);
       const cast = {op: "backgroundCast", action: "status"};

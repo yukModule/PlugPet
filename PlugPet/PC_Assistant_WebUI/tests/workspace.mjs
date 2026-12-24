@@ -22,7 +22,7 @@ test("edit only startup event in TF config", () => {
   assert(cfg.resources.some((r) => r.kind === "anim"));
   assert.equal(
     cfg.update("upSD", ["sa:0", "su:2"]),
-    text.replace("upSD=[sa:0]", "upSD=[sa:0],[su:2]"),
+    text.replace(/^upSD=[^\r\n]*/m, "upSD=[sa:0],[su:2]"),
   );
   assert.equal(new Set(events.map((e) => e.id)).size, 13);
   assert.throws(() => cfg.update("upSD", Array(5).fill("sa:1")));

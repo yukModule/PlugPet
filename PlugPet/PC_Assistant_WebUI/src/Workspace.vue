@@ -2,7 +2,11 @@
 import { ref, computed } from "vue";
 import Media from "./Media.vue";
 const media = ref(false);
+import { bridge, channel, localHost } from "./bridge";
+import { storage } from "./files";
+import { autoIndexResources, describeIndex } from "./resourceIndex";
 import { watch, watchEffect } from "vue";
+import { onMounted, onUnmounted } from "vue";
 import { defaults, thresholds, type sample } from "./touch";
 import {
   buildCommand,
@@ -202,6 +206,72 @@ function reset() {
   cmd.value = "";
   draft.value = null;
 }
+let discoveryToken = 0;
+async function hostCardPaths() {
+  const result = await bridge<{ files: { path: string }[] }>("sdcardScan");
+  return result.files.map((file) => file.path);
+}
+async function deviceCardPaths(ip: string) {
+  const controller = new AbortController();
+  const api = storage(await channel(ip, "files"), controller.signal);
+  const paths: string[] = [];
+  async function walk(directory: string) {
+    for (const entry of await api.list(directory)) {
+      const path = directory ? directory + "/" + entry.name : entry.name;
+      if (entry.folder) await walk(path);
+      else paths.push(path);
+    }
+  }
+  await walk("");
+  return paths;
+}
+async function discoverResources(raw: string) {
+  if (!raw) return;
+  const token = ++discoveryToken;
+  let paths: string[] = [], place = "";
+  try {
+    if (props.connected && props.wifiIp) {
+      place = "设备 TF 卡";
+      try {
+        paths = await deviceCardPaths(props.wifiIp);
+      } catch (error) {
+        if (!localHost) throw error;
+        place = "本地 sdcard";
+        paths = await hostCardPaths();
+      }
+    } else if (localHost) {
+      place = "本地 sdcard";
+      paths = await hostCardPaths();
+    } else return;
+  } catch (error) {
+    if (token === discoveryToken && text.value === raw)
+      inspection.value = "未能自动检查素材：" + String(error).replace(/^Error:\s*/, "");
+    return;
+  }
+  if (token !== discoveryToken || text.value !== raw) return;
+  const indexed = autoIndexResources(raw, paths);
+  if (!indexed.added.length) return;
+  text.value = indexed.text;
+  inspection.value = describeIndex(indexed.added) + "。" + place + "上未写入索引的素材现在可以选用。";
+  status.value = "已加载配置，并自动补入素材索引。索引目前只在工作区中，点击「写入配置」后设备才会识别。";
+  persist();
+}
+function selectEvents() {
+  media.value = false;
+  tuning.value = false;
+  if (props.visible && text.value) void discoverResources(text.value);
+}
+function rediscoverOnReturn() {
+  if (props.visible && text.value) void discoverResources(text.value);
+}
+onMounted(() => {
+  window.addEventListener("focus", rediscoverOnReturn);
+  document.addEventListener("visibilitychange", rediscoverOnReturn);
+});
+onUnmounted(() => {
+  window.removeEventListener("focus", rediscoverOnReturn);
+  document.removeEventListener("visibilitychange", rediscoverOnReturn);
+});
 function replace(raw: string, name: string, files?: File[]) {
   parseConfig(raw);
   if (
@@ -211,13 +281,17 @@ function replace(raw: string, name: string, files?: File[]) {
   )
     return;
   original = raw;
-  inspection.value = files ? inspectFiles(raw, files) : "";
-  text.value = raw;
+  const indexed = files
+    ? autoIndexResources(raw, files.map((file) => file.webkitRelativePath.split("/").slice(1).join("/")))
+    : { text: raw, added: [] };
+  inspection.value = files ? inspectFiles(indexed.text, files) : "";
+  text.value = indexed.text;
   source.value = name;
   index.value = 0;
   reset();
-  status.value = "已加载配置。素材仍保存在 TF 卡，不通过串口传图。";
+  status.value = "已加载配置。" + (indexed.added.length ? describeIndex(indexed.added) + "。" : "") + "素材仍保存在 TF 卡，不通过串口传图。";
   persist();
+  if (!files) void discoverResources(indexed.text);
 }
 function inspectFiles(raw: string, files: File[]) {
   const paths = new Set(
@@ -428,6 +502,13 @@ async function transfer(write: boolean) {
     emit("transfer", false);
   }
 }
+watch(
+  () => [props.visible, props.connected, props.wifiIp],
+  ([visible]) => {
+    if (visible && text.value) void discoverResources(text.value);
+  },
+  { immediate: true },
+);
 </script>
 <template>
   <fieldset :disabled="pending || (transferring && !writingMedia)" class="work">
@@ -435,10 +516,7 @@ async function transfer(write: boolean) {
       <div class="sections">
         <button
           :class="{ chosen: !media && !tuning }"
-          @click="
-            media = false;
-            tuning = false;
-          "
+          @click="selectEvents"
         >
           <MousePointer2 />触摸事件
         </button>
