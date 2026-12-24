@@ -437,6 +437,7 @@ typedef struct {
 typedef struct {
     bool valid;
     bool pinned;                /* [always] 常驻，不被 ul/LRU 卸载 */
+    bool packed;                /* RGB565 全帧 + alpha PackBits，按需解为 RGBA */
     int count;
     int cfg_w, cfg_h;           /* 配置 w/h（资源签名） */
     int cfg_frames;
@@ -449,6 +450,10 @@ typedef struct {
     img_buf_t *mirror[MIRROR_MODE_COUNT];   /* [count]，1=x 2=y 3=xy */
     bool mirror_valid[MIRROR_MODE_COUNT];
     int mirror_count[MIRROR_MODE_COUNT];
+    uint16_t packed_w, packed_h;
+    uint8_t *packed_rgb;        /* count * packed_w * packed_h * 2 */
+    uint8_t **packed_alpha;     /* [count]，每帧独立的 PackBits 透明通道 */
+    uint32_t *packed_alpha_size;
 } anim_cache_t;
 
 /*
@@ -488,6 +493,7 @@ typedef struct {
     size_t added;           /* 基础帧累计字节 */
     size_t mirror_added;    /* 当前镜像模式累计字节 */
     bool room_reserved, streaming, startup, raw_first;
+    bool packed, no_pack;   /* 长动画尝试紧凑全缓存；失败后本次配置改走流式 */
     int64_t started_us;
     uint32_t open_us, read_us, crc_us, copy_us, lcd_us, bytes_read;
 } anim_load_job_t;
@@ -572,6 +578,15 @@ static struct {
     size_t reserved[3];
     int mode, visible, ready;
 } s_stream;
+/* 紧凑全帧缓存的下一帧由渲染核心的低优先级任务预解码，与 SPI 刷屏重叠。 */
+typedef struct {
+    const anim_cache_t *cache;
+    img_buf_t *dst;
+    int frame, mode;
+} anim_pdecode_req_t;
+static anim_pdecode_req_t s_pdecode_req;
+static TaskHandle_t s_pdecode_task;
+static volatile int s_pdecode_state; /* 0 空闲，1 解码中，2 成功，3 失败 */
 /* Built once per playback: per-frame start cluster and exact file size. */
 static struct {
     int anim, count;
@@ -579,6 +594,7 @@ static struct {
     FATFS *fs;
 } s_stream_index;
 static anim_cache_t s_anim_cache[SYS_MAX_ANIMS];         /* 每个动画独立的 PSRAM 缓存 */
+static bool s_anim_no_pack[SYS_MAX_ANIMS];
 static size_t s_anim_cache_bytes;                        /* 所有动画缓存占用（像素字节） */
 static anim_load_job_t s_anim_job;                       /* 后台预加载任务（一次一个） */
 
@@ -693,6 +709,11 @@ static void anim_cache_release(int idx);
 static void anim_cache_release_all(void);
 static anim_cache_t *anim_cache_ensure(int idx);
 static void anim_stop_playing(bool hide);
+static void anim_packed_decode_wait(void);
+static bool anim_packed_decode_submit(const anim_cache_t *c, int frame,
+                                      img_buf_t *dst, int mode);
+static int anim_packed_decode_poll(void);
+static void anim_packed_decode_worker(void *arg);
 static void img_buf_release(img_buf_t *b);
 static void img_mirror_in_place(img_buf_t *b, bool mirror_x, bool mirror_y);
 static bool img_prepare(img_buf_t *b, int w, int h, bool mirror_x, bool mirror_y);
@@ -4251,6 +4272,7 @@ static void anim_stream_index_clear(void)
 
 static void anim_stream_reset(void)
 {
+    anim_packed_decode_wait();
     if (s_anim_job.streaming || s_anim_job.raw_first) {
         anim_job_abort(false);
     }
@@ -4289,6 +4311,17 @@ static void anim_cache_release(int idx)
 
     anim_frames_drop(c->base, c->count);
     c->base = NULL;
+    if (c->packed_alpha != NULL) {
+        for (int i = 0; i < c->count; i++) free(c->packed_alpha[i]);
+    }
+    free(c->packed_alpha);
+    free(c->packed_alpha_size);
+    free(c->packed_rgb);
+    c->packed_alpha = NULL;
+    c->packed_alpha_size = NULL;
+    c->packed_rgb = NULL;
+    c->packed = false;
+    c->packed_w = c->packed_h = 0;
     for (int m = 1; m < MIRROR_MODE_COUNT; m++) {
         anim_frames_drop(c->mirror[m], c->mirror_count[m]);
         c->mirror[m] = NULL;
@@ -4317,6 +4350,7 @@ static void anim_cache_release_all(void)
     for (int i = 0; i < SYS_MAX_ANIMS; i++) {
         anim_cache_release(i);
     }
+    memset(s_anim_no_pack, 0, sizeof(s_anim_no_pack));
 }
 
 /* 最久未使用、且不是常驻/当前播放的缓存；没有则 -1 */
@@ -4352,6 +4386,266 @@ static bool anim_cache_make_room(size_t need, int exclude)
         anim_cache_release(victim);
     }
     return true;
+}
+
+/*
+ * 长动画的紧凑全帧缓存：RGB565 原样拼接，透明通道按行优先的像素序列做
+ * PackBits。控制字节 0..127 表示随后 count+1 个字面量，129..255 表示
+ * 随后一个字节重复 257-control 次（2..128）。这样大多数完全不透明帧
+ * 只占很小空间，半透明边缘仍精确保留；解码回交错 RGBA 后交给 LVGL。
+ */
+static bool anim_packed_encode_alpha(const uint8_t *rgba, size_t pixels,
+                                     uint8_t *out, size_t *out_size)
+{
+    size_t src = 0, dst = 0;
+    while (src < pixels) {
+        size_t run = 1;
+        uint8_t a = rgba[src * 3 + 2];
+        while (src + run < pixels && run < 128 &&
+               rgba[(src + run) * 3 + 2] == a) {
+            run++;
+        }
+        if (run >= 3) {
+            out[dst++] = (uint8_t)(257 - run);
+            out[dst++] = a;
+            src += run;
+            continue;
+        }
+        size_t start = src, count = 0;
+        while (src < pixels && count < 128) {
+            run = 1;
+            a = rgba[src * 3 + 2];
+            while (src + run < pixels && run < 3 &&
+                   rgba[(src + run) * 3 + 2] == a) {
+                run++;
+            }
+            if (run >= 3) break;
+            src++;
+            count++;
+        }
+        out[dst++] = (uint8_t)(count - 1);
+        for (size_t i = 0; i < count; i++) {
+            out[dst++] = rgba[(start + i) * 3 + 2];
+        }
+    }
+    *out_size = dst;
+    return true;
+}
+
+/* 为一个原本放不进半预算的 3B/px 动画保留紧凑全帧空间。返回 false 则回退旧策略。 */
+static bool anim_packed_reserve(anim_load_job_t *j)
+{
+    anim_cache_t *c = &s_anim_cache[j->idx];
+    if (j->no_pack || j->bpp != 3 || j->count <= 1 ||
+        j->scale_w <= 0 || j->scale_h <= 0) {
+        return false;
+    }
+    size_t pixels = (size_t)j->scale_w * j->scale_h;
+    size_t rgb_bytes = pixels * 2u * (size_t)j->count;
+    size_t table_bytes = (size_t)j->count * (sizeof(uint8_t *) + sizeof(uint32_t));
+    if (!anim_cache_make_room(rgb_bytes + table_bytes, j->idx)) {
+        return false;
+    }
+    uint8_t *rgb = heap_caps_malloc(rgb_bytes, IMAGE_MEMORY_CAPS);
+    if (rgb == NULL) rgb = malloc(rgb_bytes);
+    uint8_t **alpha = calloc((size_t)j->count, sizeof(*alpha));
+    uint32_t *sizes = calloc((size_t)j->count, sizeof(*sizes));
+    if (rgb == NULL || alpha == NULL || sizes == NULL) {
+        free(rgb);
+        free(alpha);
+        free(sizes);
+        return false;
+    }
+    c->packed = true;
+    c->packed_w = (uint16_t)j->scale_w;
+    c->packed_h = (uint16_t)j->scale_h;
+    c->packed_rgb = rgb;
+    c->packed_alpha = alpha;
+    c->packed_alpha_size = sizes;
+    c->bytes += rgb_bytes + table_bytes;
+    s_anim_cache_bytes += rgb_bytes + table_bytes;
+    j->packed = true;
+    return true;
+}
+
+/* 把刚完成 CRC/缩放的 RGBA 帧压进全帧缓存，并释放临时原始帧。 */
+static bool anim_packed_store(anim_load_job_t *j, img_buf_t *b)
+{
+    anim_cache_t *c = &s_anim_cache[j->idx];
+    if (!j->packed || b->data == NULL || b->w != c->packed_w ||
+        b->h != c->packed_h || j->frame < 0 || j->frame >= c->count) {
+        return false;
+    }
+    size_t pixels = (size_t)b->w * b->h;
+    size_t worst = pixels + (pixels + 127u) / 128u + 16u;
+    uint8_t *scratch = heap_caps_malloc(worst, IMAGE_MEMORY_CAPS);
+    if (scratch == NULL) scratch = malloc(worst);
+    if (scratch == NULL) return false;
+    size_t used = 0;
+    anim_packed_encode_alpha(b->data, pixels, scratch, &used);
+    uint8_t *alpha = heap_caps_malloc(used, IMAGE_MEMORY_CAPS);
+    if (alpha == NULL) alpha = malloc(used);
+    if (alpha == NULL) {
+        free(scratch);
+        return false;
+    }
+    memcpy(alpha, scratch, used);
+    free(scratch);
+    uint8_t *rgb = c->packed_rgb + (size_t)j->frame * pixels * 2u;
+    const uint8_t *src = b->data;
+    for (size_t i = 0; i < pixels; i++) {
+        rgb[i * 2] = src[i * 3];
+        rgb[i * 2 + 1] = src[i * 3 + 1];
+    }
+    c->packed_alpha[j->frame] = alpha;
+    c->packed_alpha_size[j->frame] = (uint32_t)used;
+    c->bytes += used;
+    s_anim_cache_bytes += used;
+    img_buf_release(b);
+    return true;
+}
+
+/* 解一帧紧凑缓存到调用方的 3B/px 目标；镜像直接写入最终位置，避免二次读写 PSRAM。 */
+static bool anim_packed_decode(const anim_cache_t *c, int frame, img_buf_t *dst,
+                               int mode)
+{
+    if (c == NULL || !c->packed || frame < 0 || frame >= c->count ||
+        dst == NULL || dst->data == NULL) {
+        return false;
+    }
+    size_t pixels = (size_t)c->packed_w * c->packed_h;
+    size_t bytes = pixels * 3u;
+    if (dst->cap < bytes || dst->w != c->packed_w || dst->h != c->packed_h) {
+        return false;
+    }
+    const uint8_t *alpha = c->packed_alpha[frame];
+    size_t alpha_size = c->packed_alpha_size[frame];
+    const uint8_t *rgb = c->packed_rgb + (size_t)frame * pixels * 2u;
+    const int w = c->packed_w, h = c->packed_h;
+    const bool flip_x = (mode & 1) != 0;
+    const bool flip_y = (mode & 2) != 0;
+    const int step = flip_x ? -3 : 3;
+    int x = 0, y = 0;
+    uint8_t *out = dst->data;
+    uint8_t *row = out + (flip_y ? (size_t)(h - 1) * w * 3u : 0);
+    uint8_t *write = row + (flip_x ? (size_t)(w - 1) * 3u : 0);
+    if (alpha == NULL || alpha_size == 0) return false;
+    size_t ai = 0, p = 0;
+    while (ai < alpha_size) {
+        uint8_t ctrl = alpha[ai++];
+        if (ctrl < 128) {
+            size_t count = (size_t)ctrl + 1;
+            if (ai + count > alpha_size || p + count > pixels) return false;
+            size_t left = count;
+            while (left > 0) {
+                int chunk = w - x;
+                if ((size_t)chunk > left) chunk = (int)left;
+                const uint8_t *src = rgb + p * 2u;
+                uint8_t *dp = write;
+                for (int i = 0; i < chunk; i++, p++, src += 2) {
+                    dp[0] = src[0];
+                    dp[1] = src[1];
+                    dp[2] = alpha[ai++];
+                    if (i + 1 < chunk) dp += step;
+                }
+                left -= (size_t)chunk;
+                x += chunk;
+                if (x == w) {
+                    x = 0;
+                    if (++y < h) {
+                        row += flip_y ? -(int)(w * 3u) : (int)(w * 3u);
+                        write = row + (flip_x ? (size_t)(w - 1) * 3u : 0);
+                    }
+                } else {
+                    write = row + (size_t)(flip_x ? w - 1 - x : x) * 3u;
+                }
+            }
+        } else if (ctrl > 128) {
+            if (ai >= alpha_size) return false;
+            size_t count = (size_t)(257 - ctrl);
+            uint8_t a = alpha[ai++];
+            if (p + count > pixels) return false;
+            size_t left = count;
+            while (left > 0) {
+                int chunk = w - x;
+                if ((size_t)chunk > left) chunk = (int)left;
+                const uint8_t *src = rgb + p * 2u;
+                uint8_t *dp = write;
+                for (int i = 0; i < chunk; i++, p++, src += 2) {
+                    dp[0] = src[0];
+                    dp[1] = src[1];
+                    dp[2] = a;
+                    if (i + 1 < chunk) dp += step;
+                }
+                left -= (size_t)chunk;
+                x += chunk;
+                if (x == w) {
+                    x = 0;
+                    if (++y < h) {
+                        row += flip_y ? -(int)(w * 3u) : (int)(w * 3u);
+                        write = row + (flip_x ? (size_t)(w - 1) * 3u : 0);
+                    }
+                } else {
+                    write = row + (size_t)(flip_x ? w - 1 - x : x) * 3u;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    if (p != pixels) {
+        return false;
+    }
+    return true;
+}
+
+/* 停止播放、切换模式或回收缓存前先收回解码任务，避免释放仍在写入的缓冲。 */
+static void anim_packed_decode_wait(void)
+{
+    while (__atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) == 1) {
+        vTaskDelay(1);
+    }
+    __atomic_store_n(&s_pdecode_state, 0, __ATOMIC_RELEASE);
+}
+
+static bool anim_packed_decode_submit(const anim_cache_t *c, int frame,
+                                      img_buf_t *dst, int mode)
+{
+    if (s_pdecode_task == NULL ||
+        __atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) != 0) {
+        return false;
+    }
+    s_pdecode_req = (anim_pdecode_req_t){
+        .cache = c, .dst = dst, .frame = frame, .mode = mode,
+    };
+    __atomic_store_n(&s_pdecode_state, 1, __ATOMIC_RELEASE);
+    xTaskNotifyGive(s_pdecode_task);
+    return true;
+}
+
+/* 返回 1=解码成功，0=尚未完成或当前无任务，-1=失败；完成结果只读取一次。 */
+static int anim_packed_decode_poll(void)
+{
+    int state = __atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE);
+    if (state == 2 || state == 3) {
+        __atomic_store_n(&s_pdecode_state, 0, __ATOMIC_RELEASE);
+        return state == 2 ? 1 : -1;
+    }
+    return 0;
+}
+
+static void anim_packed_decode_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (__atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) != 1) {
+            continue;
+        }
+        anim_pdecode_req_t req = s_pdecode_req;
+        bool ok = anim_packed_decode(req.cache, req.frame, req.dst, req.mode);
+        __atomic_store_n(&s_pdecode_state, ok ? 2 : 3, __ATOMIC_RELEASE);
+    }
 }
 
 static bool anim_cache_matches(const anim_cache_t *c, const anim_cfg_t *a)
@@ -4391,7 +4685,7 @@ static bool anim_cache_build_mirror(anim_cache_t *c, int mode)
     if (c->mirror_valid[mode] && c->mirror_count[mode] == c->count) {
         return true;
     }
-    if (c->base == NULL || c->count <= 0) {
+    if (c->packed || c->base == NULL || c->count <= 0) {
         return false;
     }
 
@@ -4852,8 +5146,8 @@ static void anim_job_finish_frame(void)
     anim_cache_t *c = &s_anim_cache[j->idx];
     img_buf_t *b = j->dst;
 
-    b->keyed = false;
     if (j->streaming) {
+        b->keyed = false;
         img_mirror_in_place(b, s_stream.mode & 1, s_stream.mode & 2);
         s_stream.ready = j->frame;
         anim_raw_close(j);
@@ -4864,10 +5158,22 @@ static void anim_job_finish_frame(void)
         anim_raw_close(j);
         j->raw_first = false;
     }
-    size_t bytes = (size_t)b->w * b->h * (size_t)img_buf_bpp(b);
-    j->added += bytes;
-    c->bytes += bytes;
-    s_anim_cache_bytes += bytes;
+    if (j->packed) {
+        if (!anim_packed_store(j, b)) {
+            ESP_LOGW(TAG, "anim [%d]: compact cache allocation failed at frame %d; retry streaming",
+                     j->idx, j->frame);
+            s_anim_no_pack[j->idx] = true;
+            anim_job_abort(true);
+            return;
+        }
+        j->added = c->bytes;
+    } else {
+        b->keyed = false;
+        size_t bytes = (size_t)b->w * b->h * (size_t)img_buf_bpp(b);
+        j->added += bytes;
+        c->bytes += bytes;
+        s_anim_cache_bytes += bytes;
+    }
 
     j->frame++;
     if (j->frame < j->count) {
@@ -4896,13 +5202,16 @@ static void anim_job_finish_frame(void)
              (unsigned)(j->lcd_us / 1000),
              (unsigned)j->bytes_read);
     ESP_LOGI(TAG, "anim [%d] %s cached: %d frame(s) %ux%u, base %u KB (total %u KB)",
-             j->idx, a->name, j->count, c->base[0].w, c->base[0].h,
-             (unsigned)(j->added / 1024), (unsigned)(s_anim_cache_bytes / 1024));
+             j->idx, a->name, j->count,
+             c->packed ? c->packed_w : c->base[0].w,
+             c->packed ? c->packed_h : c->base[0].h,
+             (unsigned)(c->bytes / 1024), (unsigned)(s_anim_cache_bytes / 1024));
 
     j->phase = ANIM_JOB_MIRROR;
     /* Startup uses the base frames. Leave room for resident resources
        and build other mirror modes on demand. */
-    j->mirror_mode = (j->startup || c->count < a->frames) ? MIRROR_MODE_COUNT : 1;
+    j->mirror_mode = (j->startup || c->packed || c->count < a->frames)
+                         ? MIRROR_MODE_COUNT : 1;
     j->mirror_frame = 0;
     j->mirror_added = 0;
 }
@@ -5014,7 +5323,7 @@ static bool anim_job_step(void)
     case ANIM_JOB_OPEN: {
         anim_frame_path(a, j->frame, j->path, sizeof(j->path));
         if (!j->streaming) j->dst = &c->base[j->frame];
-        if ((j->streaming || j->raw_first) && anim_raw_map(j)) {
+        if ((j->streaming || j->packed || j->raw_first) && anim_raw_map(j)) {
             j->fd = -1;
             ssize_t n = anim_raw_read(j, 0, j->hdr, sizeof(j->hdr));
             if (n != (ssize_t)sizeof(j->hdr)) {
@@ -5113,15 +5422,22 @@ static bool anim_job_step(void)
             }
         } else if (!j->room_reserved) {
             // Leave half the shared budget available for other actions.
-            if (j->count > 1 && (frame * j->count > SYS_ANIM_CACHE_MAX / 2 ||
-                !anim_cache_make_room(frame * j->count, j->idx))) {
+            if (j->count > 1 && frame * j->count > SYS_ANIM_CACHE_MAX / 2) {
+                if (anim_packed_reserve(j)) {
+                    j->room_reserved = true;
+                } else {
+                    c->count = j->count = 1;
+                }
+            } else if (j->count > 1 &&
+                       !anim_cache_make_room(frame * j->count, j->idx)) {
                 c->count = j->count = 1;
             }
-            if (!anim_cache_make_room(frame * j->count, j->idx)) {
+            if (!j->room_reserved &&
+                !anim_cache_make_room(frame * j->count, j->idx)) {
                 anim_job_abort(true);
                 return false;
             }
-            j->room_reserved = true;
+            if (!j->room_reserved) j->room_reserved = true;
         }
         j->phase = ANIM_JOB_ALLOC;
         return true;
@@ -5388,6 +5704,7 @@ static bool anim_job_begin(int idx)
     s_anim_job.idx = idx;
     s_anim_job.count = count;
     s_anim_job.raw_first = count == 1 && count < a->frames;
+    s_anim_job.no_pack = s_anim_no_pack[idx];
 
     ESP_LOGI(TAG, "loading anim [%d] %s: %d frame(s) from SD", idx, a->name,
              count);
@@ -5423,6 +5740,10 @@ static anim_cache_t *anim_cache_ensure(int idx)
         return c->valid ? c : NULL;
     }
     anim_job_finish_sync();
+    if (!c->valid && s_anim_no_pack[idx] && !s_anim_job.active &&
+        anim_job_begin(idx)) {
+        anim_job_finish_sync();
+    }
     return c->valid ? c : NULL;
 }
 
@@ -5450,6 +5771,31 @@ static void send_over(int index)
     }
     ESP_LOGI(TAG, "serial: %.*s", n > 0 ? n - 1 : 0, msg);
     event_on_back(index);
+}
+
+/* 紧凑缓存播放：两个 RGBA 解码缓冲与流式帧共用内存账本和防撕裂双缓冲。 */
+static bool anim_packed_prepare_decode(anim_cache_t *c, int idx)
+{
+    size_t bytes = (size_t)c->packed_w * c->packed_h * 3u;
+    for (int i = 1; i <= 2; i++) {
+        if (!anim_cache_make_room(bytes, idx)) {
+            return false;
+        }
+        img_buf_t *b = &s_stream.buf[i];
+        uint8_t *pixels = heap_caps_malloc(bytes, IMAGE_MEMORY_CAPS);
+        if (pixels == NULL) {
+            return false;
+        }
+        b->data = pixels;
+        b->cap = bytes;
+        b->w = c->packed_w;
+        b->h = c->packed_h;
+        b->bpp = 3;
+        b->keyed = false;
+        s_stream.reserved[i] = bytes;
+        s_anim_cache_bytes += bytes;
+    }
+    return true;
 }
 
 static void anim_start(const sys_cmd_t *cmd, bool startup)
@@ -5505,8 +5851,27 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     int count = c->count;
     int total_frames = a->frames;
     const img_buf_t *active = c->base;
+    int initial_slot = 0;
 
-    if (mode != 0) {
+    if (c->packed) {
+        s_stream.mode = mode;
+        if (!anim_packed_prepare_decode(c, idx) ||
+            !anim_packed_decode(c, 0, &s_stream.buf[1], mode)) {
+            ESP_LOGE(TAG, "packed anim [%d]: decode buffer allocation failed", idx);
+            anim_stream_reset();
+            anim_stop_playing(true);
+            s_cur_anim = -1;
+            ui_refresh();
+            return;
+        }
+        s_stream.visible = 1;
+        s_stream.ready = 0;
+        fill_frame_dsc_from(s_stream.buf, 1);
+        initial_slot = 1;
+        ESP_LOGI(TAG, "anim [%d] packed %d frames: RGB565 %u KB + alpha %u KB, decode ping-pong ready",
+                 idx, count, (unsigned)((size_t)c->packed_w * c->packed_h * 2u * (size_t)count / 1024),
+                 (unsigned)(c->bytes / 1024));
+    } else if (mode != 0) {
         bool had_variant = c->mirror_valid[mode] && c->mirror_count[mode] == count;
         if (!had_variant) {
             ESP_LOGI(TAG, "building mirror %s variant in memory (no SD read)",
@@ -5523,8 +5888,10 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         }
     }
 
-    for (int i = 0; i < count; i++) {
-        fill_frame_dsc_from(active, i);
+    if (!c->packed) {
+        for (int i = 0; i < count; i++) {
+            fill_frame_dsc_from(active, i);
+        }
     }
     if (cmd->overlay_set && !cmd->overlay) {
         /* 先停止旧动画并隐藏旧层，再写入新播放状态（避免清掉刚设的 active）。 */
@@ -5560,8 +5927,8 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
 
     int x = cmd->x != INT_MIN ? cmd->x : a->x;
     int y = cmd->y != INT_MIN ? cmd->y : a->y;
-    int fw = active[0].w;
-    int fh = active[0].h;
+    int fw = c->packed ? c->packed_w : active[0].w;
+    int fh = c->packed ? c->packed_h : active[0].h;
     if (x == INT_MIN) {
         x = (LCD_H_RES - fw) / 2;
     }
@@ -5587,7 +5954,7 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         }
     }
 
-    lv_img_set_src(s_anim_img, &s_frame_dsc[0]);
+    lv_img_set_src(s_anim_img, &s_frame_dsc[initial_slot]);
     s_stream.mode = mode;
     if (count < a->frames) {
         ESP_LOGI(TAG, "anim [%d] streaming %d frames (%d cached, %s)",
@@ -5625,7 +5992,9 @@ static void anim_tick(void)
     }
     int next = (s_cur_frame + 1) % s_anim_frame_count;
     int slot = next;
-    bool streaming = s_anim_cache[s_cur_anim].count < s_anim_frame_count;
+    anim_cache_t *cache = &s_anim_cache[s_cur_anim];
+    bool packed = cache->packed;
+    bool streaming = !packed && cache->count < s_anim_frame_count;
     if (streaming && next != 0) {
         slot = s_stream.visible == 1 ? 2 : 1;
         if (s_stream.ready != next) {
@@ -5650,6 +6019,32 @@ static void anim_tick(void)
             return; // Pump in bounded slices; do not advance the clock or cycle count.
         }
     }
+    if (packed) {
+        slot = s_stream.visible == 1 ? 2 : 1;
+        if (s_stream.ready != next) {
+            int done = anim_packed_decode_poll();
+            if (done == 0 && __atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) == 0) {
+                /* 正常情况下下一帧已在上一帧刷新期间预解码；这里只提交首帧。 */
+                if (anim_packed_decode_submit(cache, next, &s_stream.buf[slot],
+                                              s_stream.mode)) {
+                    return;
+                }
+                done = anim_packed_decode(cache, next, &s_stream.buf[slot],
+                                          s_stream.mode) ? 1 : -1;
+            }
+            if (done == 0) {
+                return; /* 解码任务尚未收回另一块乒乓缓冲。 */
+            }
+            if (done < 0) {
+                ESP_LOGE(TAG, "packed anim [%d]: decode frame %d failed",
+                         s_cur_anim, next);
+                s_anim_active = false;
+                return;
+            }
+            fill_frame_dsc_from(s_stream.buf, slot);
+            s_stream.ready = next;
+        }
+    }
     TickType_t now = xTaskGetTickCount();
     if ((int32_t)(now - s_next_tick) < 0) {
         return;
@@ -5658,6 +6053,9 @@ static void anim_tick(void)
     anim_cfg_t *a = &s_cfg.anims[s_cur_anim];
     if (streaming) {
         if (slot) fill_frame_dsc_from(s_stream.buf, slot);
+        s_stream.visible = slot;
+        s_stream.ready = 0;
+    } else if (packed) {
         s_stream.visible = slot;
         s_stream.ready = 0;
     }
@@ -5706,6 +6104,12 @@ static void anim_tick(void)
 
     s_cur_frame = next;
     lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
+    if (packed) {
+        /* 当前帧交给 LVGL 后，让低优先级任务在空闲乒乓缓冲准备下一帧。 */
+        int after = (next + 1) % s_anim_frame_count;
+        int other = slot == 1 ? 2 : 1;
+        anim_packed_decode_submit(cache, after, &s_stream.buf[other], s_stream.mode);
+    }
     lv_timer_ready(_lv_disp_get_refr_timer(s_lv_disp));
     ui_refresh();
 
@@ -8422,6 +8826,12 @@ void app_main(void)
         ui_init();
         xTaskCreatePinnedToCore(render_task, "sys_render", 8192, NULL, 3, NULL,
                                 CONFIG_FREERTOS_NUMBER_OF_CORES - 1);
+        if (xTaskCreatePinnedToCore(anim_packed_decode_worker, "anim_decode",
+                                    4096, NULL, 2, &s_pdecode_task,
+                                    CONFIG_FREERTOS_NUMBER_OF_CORES - 1) != pdPASS) {
+            s_pdecode_task = NULL;
+            ESP_LOGW(TAG, "packed animation decode task unavailable; using sync decode");
+        }
     } else {
         ESP_LOGE(TAG, "display init FAILED");
     }
