@@ -365,9 +365,7 @@ watch(
       ?.scrollIntoView({ block: "nearest" }),
   { flush: "post" },
 );
-const zoom = ref(
-    window.innerHeight < 730 || window.innerWidth < 1050 ? 1.5 : 2,
-  ),
+const zoom = ref(2),
   panel = ref(""),
   notice = ref(""),
   saved = ref(true),
@@ -814,6 +812,7 @@ const network = ref<InstanceType<typeof Network>>();
 const ntpActive = ref(false);
 const firmwareVersion = ref("");
 const collapsed = ref(false);
+const showProperties = ref(false);
 try { collapsed.value = localStorage.getItem("plugpet.compact") === "1"; } catch {}
 watch(collapsed, value => {
   try { localStorage.setItem("plugpet.compact",value ? "1" : "0"); } catch {}
@@ -880,33 +879,21 @@ watch(
 );
 const tip = (id: Action) => bindings[id][0] + " · " + keys.value[id];
 let userZoom = false;
+function fitScale(v: HTMLElement) {
+  const space = Math.min(v.clientWidth - 48, v.clientHeight - 80);
+  return Math.max(0.5, Math.min(8, Math.floor(space / 2.4) / 100));
+}
 function resetView(actual = false) {
   userZoom = actual;
   const v = viewport.value;
-  zoom.value = actual
-    ? 1
-    : v
-      ? Math.max(
-          0.5,
-          Math.min(
-            8,
-            Math.floor(
-              (Math.min(v.clientWidth - 48, v.clientHeight - 80) / 240) * 100,
-            ) / 100,
-          ),
-        )
-      : 2;
+  zoom.value = actual ? 1 : v ? fitScale(v) : 2;
   panX.value = panY.value = 0;
 }
 function boundPan() {
   const v = viewport.value;
   if (!v || !v.clientWidth || !v.clientHeight) return;
   if (!userZoom && panel.value !== "界面预览") {
-    const maxFit =
-      Math.floor(
-        (Math.min(v.clientWidth - 48, v.clientHeight - 80) / 240) * 100,
-      ) / 100;
-    if (zoom.value > maxFit) zoom.value = Math.max(0.5, maxFit);
+    zoom.value = fitScale(v);
   }
   const limit = (n: number, dim: number) =>
     Math.sign(n) * Math.min(Math.abs(n), dim / 2 + zoom.value * 120 - 42);
@@ -1047,8 +1034,12 @@ watch(panel, () => {
   hand.value = false;
 });
 window.addEventListener("blur", () => (hand.value = false));
-nextTick(boundPan);
-window.addEventListener("resize", boundPan);
+// The editor also changes width when the navigation rail is toggled.
+const viewportObserver = new ResizeObserver(boundPan);
+onMounted(() => {
+  if (viewport.value) viewportObserver.observe(viewport.value);
+});
+onUnmounted(() => viewportObserver.disconnect());
 window.onkeyup = (e) => {
   if (keys.value.hand.endsWith(chord(e).split("+").pop() || " "))
     hand.value = false;
@@ -1864,7 +1855,7 @@ async function connect(com = "", ip = "") {
       @click="navigate('设备串口')"
       :title="connected ? '打开串口终端' : '连接 ESP32'"
     >
-      <i />{{ connected ? shared || "Web Serial" : "连接设备" }}
+      <i /><span>{{ connected ? shared || "Web Serial" : "连接设备" }}</span>
     </button>
     <template v-if="!toolPage"
       ><button
@@ -1881,7 +1872,7 @@ async function connect(com = "", ip = "") {
   </header>
   <div class="studioFrame" :class="{collapsed}">
     <div class="destinations" role="navigation" aria-label="主导航">
-      <button class="deviceTile" :disabled="transfer" :title="connected ? '当前连接 · ' + (shared || 'Web Serial') : '连接设备'" @click="navigate('设备串口')">
+      <button class="deviceTile" :class="{linked: connected}" :disabled="transfer" :title="connected ? '当前连接 · ' + (shared || 'Web Serial') : '连接设备'" @click="navigate('设备串口')">
         <span class="miniDisplay"><span></span></span>
         <span class="deviceText">ESP32-S3<small :class="{online:connected}">{{connected ? shared || 'Web Serial' : '未连接'}}</small></span>
       </button>
@@ -1903,8 +1894,12 @@ async function connect(com = "", ip = "") {
       <div class="grow"></div>
       <button class="boardMark" title="检查 WebUI 更新" :disabled="transfer" @click="navigate('网络与系统'); nextTick(() => network?.jump('web'))"><Cpu /><span>WebUI · {{ webVersion }}</span></button>
     </div>
-    <main v-show="!toolPage">
-      <aside>
+    <main v-show="!toolPage" :class="{ showProperties }">
+      <div class="inspectorSwitch" role="group" aria-label="编辑面板">
+        <button :aria-pressed="!showProperties" @click="showProperties = false"><Layers />图层</button>
+        <button :aria-pressed="showProperties" @click="showProperties = true"><SlidersHorizontal />属性</button>
+      </div>
+      <aside class="layerPanel">
         <h3>
           <Layers />图层 <small>{{ p.layers.length }} / 24</small
           ><span class="grow"></span
@@ -2047,7 +2042,7 @@ async function connect(com = "", ip = "") {
         </section>
       </aside>
       <article>
-        <nav>
+        <nav aria-label="画布工具">
           <button
             :disabled="!undo.length"
             @click="travel()"
@@ -2126,9 +2121,6 @@ async function connect(com = "", ip = "") {
                   : 'translate(' + panX + 'px,' + panY + 'px)',
             }"
           >
-            <div class="caption">
-              <Monitor /> ST7789 <span class="grow"></span>240 × 240
-            </div>
             <div
               class="canvas"
               :style="{
@@ -2298,10 +2290,10 @@ async function connect(com = "", ip = "") {
           }}<span class="grow"
             >{{ dirty ? "● 有修改 · " : "" }}{{ savedFile }}</span
           >
-          <span>ESP32-S3 · 240 × 240</span>
+          <span class="displaySpec"><Monitor /> ST7789 · 240 × 240</span>
         </footer>
       </article>
-      <aside>
+      <aside class="propertyPanel">
         <h3>
           <SlidersHorizontal />属性<span class="grow"></span
           ><small>{{ a ? names[a.kind] : "画布" }}</small>
