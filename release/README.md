@@ -22,7 +22,11 @@ release/
     TF_GPIO.md          空卡座测试说明
    PC_Monitor/           插件宿主（托盘常驻）、配置和五个 DLL
   sdcard/               工具读写的工作副本（config.txt + anim/img/ui/fonts/sys）
+  外壳/                 打印用 STL，顶盖通用，底座四选一
 ```
+
+打印时从 [外壳](外壳/) 选择 `顶盖.STL` 和一个底座，保持文件朝向与 100% 比例。13° 仰角底座有未增高、增高 2.5 mm 和增高 5 mm 三版，增高量按垂直桌面的方向计算，整圈落地面贴热床。原 `13度仰角底座.STL` 对应增高 5 mm 版。`辅助焊接屏幕.STL` 是可选的焊接定位工具。
+
 启动 `release\PC_Monitor\PC_Monitor.exe` 后，右键 PlugPet 托盘图标可以统一控制
 WebUI、选择 WebUI 端口并打开 `PlugPetFlash.exe`。端口会保存在 `webui.port`；
 也可以继续使用 `Start_WebUI.bat` 启动 WebUI。
