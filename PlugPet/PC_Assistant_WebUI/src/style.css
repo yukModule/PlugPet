@@ -13,9 +13,7 @@
   accent-color: var(--accent);
   --line: #dce6eb;
 }
-body {
-  min-width: 960px;
-}
+body { min-width: 700px }
 button,
 input,
 select {
@@ -56,7 +54,7 @@ footer,
 h3,
 .actions,
 .row,
-.caption,
+.displaySpec,
 label,
 form,
 .brand {
@@ -108,8 +106,7 @@ main {
       21vw,
       314px
     );
-  height: calc(100dvh - 64px);
-  min-height: 550px;
+  min-height: 0;
 }
 aside,
 article {
@@ -396,7 +393,7 @@ button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-.wrap {
+.workspace > .wrap {
   flex: none;
   position: relative;
   margin: 0;
@@ -404,13 +401,26 @@ button:focus-visible {
     0 12px 32px #14364520,
     0 0 0 1px #14364518;
 }
-.caption {
+.workspace:not(.preview) > .wrap::before {
+  content: "";
   position: absolute;
-  top: -28px;
-  font-size: 12px;
-  color: #4e6671;
-  width: 100%;
-  white-space: nowrap;
+  inset: -13px -13px -25px;
+  border-radius: 19px;
+  background: linear-gradient(145deg, #373737, #191919);
+  box-shadow: inset 0 1px 1px #ffffff38, 0 3px 0 #101010, 0 12px 26px #0003;
+  pointer-events: none;
+}
+.workspace:not(.preview) > .wrap::after {
+  content: "";
+  position: absolute;
+  bottom: -15px;
+  left: calc(50% - 7px);
+  width: 14px;
+  height: 3px;
+  border-radius: 4px;
+  background: #68d6ff;
+  box-shadow: -32px 0 #777, 32px 0 #777;
+  pointer-events: none;
 }
 .canvas {
   position: relative;
@@ -615,9 +625,6 @@ p {
   z-index: 10;
   background: #0c161ded;
 }
-.preview .caption {
-  color: #eee;
-}
 .preview .layer {
   pointer-events: none;
 }
@@ -750,7 +757,7 @@ form {
 .dark .title {
   background: none;
 }
-.dark :is(p, small, footer, label, .caption, .row svg, .context kbd, .modal p) {
+.dark :is(p, small, footer, label, .row svg, .context kbd, .modal p) {
   color: #c6c6c6;
 }
 .dark .outline {
@@ -802,7 +809,7 @@ footer {
   grid-template-columns: var(--rail-width) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   height: calc(100dvh - 64px);
-  min-height: 550px;
+  min-height: 390px;
 }
 .dark .studioFrame {
   --pane: #1c1c1c;
@@ -920,13 +927,22 @@ footer {
 }
 .topbar .brand {padding-right:22px;margin-right:6px;border-right:1px solid var(--line)}
 .topbar .pageName {padding-left:6px;border:0}
-.topbar .projectTools {gap:3px}
-.topbar .deviceBadge {border-radius:20px}
+.topbar .projectTools {
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+}
+.topbar .deviceBadge {border-radius:20px; max-width: 19vw}
+.deviceBadge span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.deviceBadge i {flex:none}
 .topbar .deviceBadge.linked {background:#17bb8612;border-color:#17bb8644}
 .studioFrame.collapsed {--rail-width:76px}
 .collapsed .destinations button {justify-content:center;padding:0}
 .collapsed .deviceTile {border:none;height:46px;background:none}
-.collapsed :is(.route span,.deviceText,.boardMark span) {display:none}
+.collapsed :is(.deviceText,.boardMark span) {display:none}
+.collapsed .destinations .route {flex-direction:column;gap:4px;font-size:11px;height:54px}
+.collapsed .destinations {padding-inline:6px}
 .collapsed .groupName {font-size:0;margin:8px 5px;border-bottom:1px solid var(--line)}
 @media(max-width:1250px){
   .studioFrame {--rail-width:76px}
@@ -935,19 +951,72 @@ footer {
   .destinations .deviceTile {height:50px;border:none;background:none}
   .deviceText,.boardMark span,.topbar .fold {display:none}
   .groupName {font-size:0;margin:4px 8px;border-bottom:1px solid var(--line)}
-  .collapsed .route span {display:inline}
 }
 @media(max-height:720px){
   .destinations{padding-block:8px;gap:3px}
   .destinations .route{height:48px}
   .groupName{margin-block:6px 4px}
 }
-.studioFrame main > aside > h3 {
-  white-space: nowrap;
-}
 .studioFrame main {
   height: 100%;
   min-width: 0;
+  background: var(--surface);
+  padding: 12px;
+  gap: 12px;
+}
+.studioFrame main > :is(aside, article) {
+  background: var(--pane);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  min-width: 0;
+}
+.studioFrame main > aside > h3 {
+  white-space: nowrap;
+  font-size: 15px;
+  letter-spacing: .3px;
+}
+.studioFrame main > .propertyPanel {
+  background:var(--surface);
+  border:0;
+}
+.propertyPanel > h3 {
+  position:sticky;
+  top:0;
+  z-index:1;
+  background:var(--surface);
+}
+.propertyPanel section {
+  margin-bottom:9px;
+  padding:14px;
+  background:var(--pane);
+  border:1px solid var(--line);
+  border-radius:12px;
+}
+main > aside > h3 > svg, .studioFrame .row.active svg {color:var(--accent)}
+main > article > nav {
+  gap: 3px;
+  padding-inline: 8px;
+}
+main > article > nav .title {text-overflow:ellipsis}
+main > article > nav button {flex:none}
+main > article > nav button[aria-pressed=true],
+.inspectorSwitch [aria-pressed=true] {
+  color: var(--accent);
+  background: var(--wash);
+}
+.inspectorSwitch {display:none}
+.studioFrame .deviceTile:enabled:hover {border-color: var(--accent)}
+.miniDisplay {position:relative}
+.deviceTile.linked .miniDisplay::after {
+  content:"";
+  position:absolute;
+  bottom:-4px;
+  right:-4px;
+  border:2px solid var(--pane);
+  width:8px;
+  height:8px;
+  background:#16bd89;
+  border-radius:50%;
 }
 .studioFrame .toolPage {
   width: auto;
@@ -1221,11 +1290,57 @@ footer {
   overflow: auto;
 }
 
-.studioFrame main>aside { background:var(--pane) }
-.studioFrame main>aside>h3 {font-size:15px;letter-spacing:.3px}
 .studioFrame :is(.row,.tile){border-radius:8px}
 .studioFrame .row.active {background:var(--wash);color:var(--accent);box-shadow:none}
-.studioFrame article>.workspace:not(.preview) .canvas {box-shadow:0 0 0 1px var(--line),0 12px 36px #0002}
+.studioFrame article>.workspace:not(.preview) .canvas {box-shadow:0 0 0 2px #101010}
+.studioFrame .tile:not(.assetTile) {
+  border:1px solid var(--line);
+  box-shadow:0 2px 0 var(--line);
+}
+.studioFrame .tile:hover {border-color:var(--accent)}
+@media (max-width: 1150px), (max-height: 650px) {
+  .studioFrame main {gap: 7px; padding: 7px}
+  main > article > nav {height:42px; gap:1px; padding-inline:5px}
+  main > article > nav button {padding:6px}
+  main > article > footer {height:34px; padding-inline:8px}
+  main > aside > h3 {height:42px}
+  main .library {padding:10px}
+  main .tile {padding-block:7px}
+}
+@media (max-width: 999px) {
+  .studioFrame main {
+    grid-template-columns:minmax(0,1fr) 248px;
+    grid-template-rows:auto minmax(0,1fr);
+  }
+  main > article {grid-area:1 / 1 / 3 / 2}
+  .inspectorSwitch {
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    padding:3px;
+    background:var(--pane);
+    border:1px solid var(--line);
+    border-radius:10px;
+  }
+  main.showProperties .layerPanel,
+  main:not(.showProperties) .propertyPanel {display:none}
+  .topbar .brand {font-size:0;gap:0;padding-right:10px}
+  .topbar .deviceBadge {max-width:115px}
+  .topbar button {padding:8px}
+  .topbar .outline {margin:0}
+  .destinations .route {height:45px;gap:3px}
+  .studioFrame .destinations {padding-block:5px;gap:2px}
+}
+@media (max-width: 760px) {
+  .topbar .deviceBadge {max-width:92px}
+  main > article > nav button {padding:4px}
+  main .displaySpec {display:none}
+}
+@media (max-height: 550px) {
+  .studioFrame .destinations .route {height:39px;gap:1px}
+  .studioFrame .destinations .groupName {margin-block:2px}
+  .studioFrame .destinations .boardMark {height:30px}
+  .studioFrame .destinations .deviceTile {height:44px}
+}
 .dark .studioFrame .deviceText small:not(.online){color:var(--quiet)}
 .dark .studioFrame .deviceText small {background:transparent}
 .dark .studioFrame button.primary {color:#ffffff;background:var(--primary-fill)}

@@ -513,15 +513,15 @@ watch(
 <template>
   <fieldset :disabled="pending || (transferring && !writingMedia)" class="work">
     <div class="rail" :inert="writingMedia">
-      <div class="sections">
+      <div class="sections" role="group" aria-label="工作区功能">
         <button
-          :class="{ chosen: !media && !tuning }"
+          :aria-pressed="!media && !tuning"
           @click="selectEvents"
         >
           <MousePointer2 />触摸事件
         </button>
         <button
-          :class="{ chosen: tuning }"
+          :aria-pressed="tuning"
           @click="
             media = false;
             tuning = true;
@@ -530,7 +530,7 @@ watch(
           <Activity />触摸阈值
         </button>
         <button
-          :class="{ chosen: media }"
+          :aria-pressed="media"
           @click="
             media = true;
             tuning = false;
@@ -1143,9 +1143,18 @@ h4 {
  padding:4px;
 }
 .rail button{padding:9px 12px;font-size:13px}
-.sections .chosen{background:var(--surface);color:var(--accent);box-shadow:0 1px 5px #0002;font-weight:650}
+.sections button[aria-pressed=true] {
+  background:var(--soft);
+  color:var(--accent);
+  font-weight:650;
+}
 .device{color:var(--sub);font-size:13px}
 @media(max-width:1100px){.rail button{padding:8px}.files,.sections{gap:2px}}
+@media(max-width:860px){
+  .rail {padding:8px;gap:4px}
+  .rail button {padding:7px 5px;gap:4px}
+  .files svg {display:none}
+}
 .device i {
   height: 8px;
   width: 8px;

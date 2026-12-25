@@ -518,6 +518,12 @@ class Host {
         try {
             int port=int.Parse(Environment.GetEnvironmentVariable("WEBUI_PORT")??"8765");
             string host=Environment.GetEnvironmentVariable("WEBUI_HOST")??"127.0.0.1";
+            bool stopRequested=false;
+            for(int i=0;i<args.Length;i++) {
+                if(args[i]=="--stop") stopRequested=true;
+                else if(args[i]=="--port" && i+1<args.Length) port=int.Parse(args[++i]);
+                else if(args[i]=="--host" && i+1<args.Length) host=args[++i];
+            }
             Require(port>0 && port<=65535 && (host=="127.0.0.1" || host=="0.0.0.0"),"Invalid WEBUI_HOST or WEBUI_PORT");
             origin="http://127.0.0.1:"+port;
             string id;
@@ -525,7 +531,7 @@ class Host {
                 id="PlugPet.Web."+BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(root.ToUpperInvariant()))).Replace("-","");
             bool created;
             using(var stop=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,id,out created)) {
-            if(args.Length==1 && args[0]=="--stop") {
+            if(stopRequested) {
                 if(created) { Console.WriteLine("No WebUI running from this directory."); return 0; }
                 stop.Set();
                 Console.WriteLine("Stopping PlugPet WebUI and releasing serial port.");
