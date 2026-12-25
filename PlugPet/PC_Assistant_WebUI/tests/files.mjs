@@ -136,3 +136,18 @@ test("computer card writer verifies nested media, skips matches and protects con
   assert.equal(writes,1);
   assert.deepEqual(data,frame);
 });
+
+test("storage stat decodes size and CRC and distinguishes a missing file", async () => {
+  const seen = [];
+  const api = storage(async (raw) => {
+    const line = new TextDecoder().decode(raw);
+    seen.push(line);
+    if (line.startsWith("C 0 0 0 ui/present.txt\n")) return Buffer.from("12 abcdef01");
+    if (line.startsWith("C 0 0 0 ui/missing.txt\n")) return Buffer.from("MISS");
+    return Buffer.from("12 ABCD");
+  }, new AbortController().signal);
+  assert.deepEqual(await api.stat("ui/present.txt"), { size: 12, sum: "abcdef01" });
+  assert.equal(await api.stat("ui/missing.txt"), null);
+  assert.deepEqual(seen, ["C 0 0 0 ui/present.txt\n", "C 0 0 0 ui/missing.txt\n"]);
+  await assert.rejects(api.stat("ui/bad.txt"), /文件信息异常/);
+});

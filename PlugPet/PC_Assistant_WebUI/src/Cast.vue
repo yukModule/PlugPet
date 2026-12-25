@@ -94,7 +94,7 @@ let url = "",
 let paintedGif: VideoFrame | undefined;
 let controller: AbortController | undefined,
   stopping = false;
-const overlay=ref(false), keying=ref(false), autoKey=ref(true), keyColor=ref("#00ff00"), tolerance=ref(38), feather=ref(0), picking=ref(false);
+const keying=ref(false), autoKey=ref(true), keyColor=ref("#00ff00"), tolerance=ref(38), feather=ref(0), picking=ref(false);
 const original=document.createElement("canvas");
 original.width=original.height=240;
 const sourceCtx=original.getContext("2d",{willReadFrequently:true})!;
@@ -115,7 +115,7 @@ function detectColor() {
   repaint();
 }
 function reset() {
-  overlay.value=false; keying.value=false; autoKey.value=true; tolerance.value=38; feather.value=0; picking.value=false;
+  keying.value=false; autoKey.value=true; tolerance.value=38; feather.value=0; picking.value=false;
   zoom.value = 1;
   x.value = y.value = 0.5;
   fill.value = false;
@@ -343,7 +343,7 @@ function repaint() {
     stillChanged = true;
   }
 }
-watch([zoom,x,y,fill,keyColor,tolerance,feather,overlay],repaint);
+watch([zoom,x,y,fill,keyColor,tolerance,feather],repaint);
 watch(keying,()=>{detect=true;picking.value=false;repaint();});
 async function toggle() {
   if (!decoder) {
@@ -355,10 +355,9 @@ async function toggle() {
 }
 function jpeg() {
   const mask=alpha;
-  const prefix=overlay.value ? "PPA1" : "PPA0";
   return new Promise<Blob>((ok, no) =>
     (mask ? original : canvas.value!).toBlob(
-      (b) => (b ? ok(mask ? new Blob([prefix, mask, b]) : b) : no(Error("编码失败"))),
+      (b) => (b ? ok(mask ? new Blob(["PPA0", mask, b]) : b) : no(Error("编码失败"))),
       "image/jpeg",
       quality.value,
     ),
@@ -391,7 +390,7 @@ async function start() {
         : await (await jpeg()).arrayBuffer();
       if (data.byteLength > 65536) throw Error("单帧过大，请降低 JPEG 画质或关闭抠色");
       const code = await session.send(data);
-      if (code === 1) throw Error(keying.value ? "透明投屏需要 261204 或更新固件，请升级或关闭抠色" : "设备无法解码 JPEG");
+      if (code === 1) throw Error(keying.value ? "透明投屏需要支持背景抠色的固件，请升级固件或关闭背景抠色" : "设备无法解码 JPEG");
       first = code === 2;
       if (!hold) frames++;
       const now = performance.now();
@@ -474,7 +473,7 @@ async function background(action = "status", value?: number | boolean, source = 
             y: y.value,
             loop: loop.value,
             fill: fill.value,
-            keying:keying.value, overlay:overlay.value, autoKey:autoKey.value, color:keyColor.value, tolerance:tolerance.value, feather:feather.value,
+            keying:keying.value, autoKey:autoKey.value, color:keyColor.value, tolerance:tolerance.value, feather:feather.value,
           }
         : {};
     const result = await bridge<Task>("backgroundCast", {
@@ -672,6 +671,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="chroma">
             <label><input type="checkbox" v-model="keying" />背景抠色</label>
+            <p v-if="!keying">投屏时暂时遮住桌宠画面，停止后恢复。</p>
             <template v-if="keying">
               <div class="castRow">
                 <button :aria-pressed="autoKey" @click="detectColor">自动取色</button>
@@ -680,8 +680,7 @@ onBeforeUnmount(() => {
               </div>
               <label class="slider">容差 · {{tolerance}}<input type="range" min="0" max="180" v-model.number="tolerance" /></label>
               <label class="slider">羽化 · {{feather}}<input type="range" min="0" max="120" v-model.number="feather" /></label>
-              <label><input type="checkbox" v-model="overlay" />叠加桌宠画面</label>
-              <p>{{ picking ? "点击预览中的背景取色" : overlay ? "透明区域显示投屏前的桌宠画面。" : "棋盘格表示透明，设备上显示为纯黑。需要新版 261204 固件。" }}</p>
+              <p>{{ picking ? "点击预览中的背景取色" : "棋盘格表示透明，设备上显示为纯黑，半透明边缘与黑色混合。需要新版 261204 固件。" }}</p>
             </template>
           </div>
           <label class="slider"

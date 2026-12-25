@@ -5,23 +5,27 @@
  * 图片控件与文本框的定位/镜像/播放；改配置后发送 "sr" 热重载，无需重编译。
  *
  * 串口指令（规范见 document/功能指令表.xlsx）：
- *   sa:<index>[,<x>,<y>,<m>,<times>,<stop>[,<back>]]
+ *   sa:<index>[,<x>,<y>,<m>,<times>,<stop>,<clean>[,<back>[,<ov>]]]
  *       index  动画索引（[anim:X]）
  *       x,y    本次播放位置；留空用配置默认值
  *       m      镜像：x / y / xy（留空不镜像）
  *       times  播放次数；0 或留空 = 无限循环
- *       stop   播完指定次数后：0=继续播放，1=停在最后一帧
+ *       stop   播完指定次数后的下一轮在第 N 帧暂停
+ *       clean  播完指定次数后的下一轮在第 N 帧清除（优先于 stop）
  *       back   非空（如 b）= 播完后串口返回 "sa:<index> over"
+ *       ov     1=保留已有画面并叠加（动画冻结上一帧为背景），0=替换；省略为旧规则
  *   sa:stop    停止动画（非常驻缓存释放，[always] 常驻缓存保留）
  *   sa:list    打印配置索引与缓存状态
  *   pl:<class>,<num>   预加载资源（class = anim|img|ui）
+ *   pl:img,<n>,x,y,w,h,m,ov  立即显示静态图片（空位置用配置，w/h=0 用原尺寸）
  *   ul:<class>,<num>   卸载资源；ul:all 卸载全部非常驻资源
+ *   clr:ui|anim|img|all  隐藏当前界面/动画/图片，不卸载缓存或动态组件
  *   cn:ram     查询 PSRAM 占用，应答 "bk:ram,<百分比>"
  *   cn:esp     握手，应答 "bk:esp"（兼容旧写法 "cn esp" -> "bk esp"）
  *   cfg:begin / cfg:data / cfg:end  校验并替换 TF 卡上的 config.txt
- *   su:<idx>[,<lv>]  显示描述型 UI；lv 0=动图下面（默认），1=动图上面
- *              （省略 lv 时用 [ui:idx] 的 lv=；界面之间互斥显示）
- *   ef:<0|1>,rtc  开关 RTC 时间刷新（rtc=1 的 label 每秒更新）
+ *   su:<idx>[,<lv>[,<ov>[,<x>,<y>]]]  显示描述型 UI；lv 0=动图下面（默认），1=动图上面
+ *              （省略 lv 时用 [ui:idx] 的 lv=；ov=1 保留已有画面并叠在最前，0=替换）
+ *   ef:<0|1>,rtc  开关时钟和信号刷新（兼容旧 rtc=1 的 label）
  *   cn:rtc,<年>,<月>,<日>,<时>,<分>[,<秒>]  设置内部 RTC 时间
  *   sr         重新读取 config.txt
  *
@@ -29,7 +33,8 @@
  *   sdcard/ui/<name>.txt 用 [ui]/[rect]/[label]/[image]/[bar]/[arc]/[line]/[button]
  *   段描述控件，格式见 sdcard/ui/clock.txt 顶部注释；由 sys_render 解析并创建。
  *   上电/sr 不创建描述型界面：su:X（或显式 pl:ui / [always]）时才加载，
- *   ul:ui / ul:all 完全删除控件并释放图片缓冲。rtc=1 的 label 用 strftime。
+ *   ul:ui / ul:all 完全删除控件并释放图片缓冲。signal= 可显示时钟和设备
+ *   指标；旧 rtc=1 的 label 按 signal=clock 解析，text 用 strftime。
  *
  * LVGL 文件系统：lv_fs_posix_init() 把 S: 映射到 /sdcard/fonts
  *   （访问写 "S:/xxx"；字体策略：不编译中文字库，个别字形用 sdcard/img 图片）。
@@ -51,6 +56,7 @@
  *   w=144
  *   h=163
  *   t=100                    ; ms/frame
+ *   frame_ms=30x2,80,30x3    ; 可选逐帧时长；与 frames 一一对应，按时间轴播放
  *
  *   [img:0]                  ; 静态图片（LVGL lv_img）
  *   name=logo
@@ -80,6 +86,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -93,10 +100,12 @@
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <sys/param.h>
+#include "anim_timeline.h"
 #include "ff.h"
 #include "diskio_sdmmc.h"
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -109,12 +118,14 @@
 
 #include "esp_check.h"
 #include "esp_heap_caps.h"
+#include "esp_image_format.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_commands.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_st7789.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_attr.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
@@ -242,7 +253,7 @@ static void touch_set_thresholds(const touch_threshold_t thresholds[EVT_BTN_COUN
 #define SYS_UI_MAX_PARTS      24     /* 单个 UI 最多控件数 */
 #define SYS_UI_MAX_POINTS     12     /* [line] 最多点数 */
 #define SYS_UI_FMT_MAX        96     /* 时间格式串长度（与 text= 上限一致） */
-#define SYS_RTC_LABELS        32     /* 全系统 RTC 文本控件上限 */
+#define SYS_SIGNAL_WIDGETS    (SYS_UI_MAX_PARTS * SYS_MAX_UIS) /* 覆盖全部界面 */
 
 #define SYS_ML_MAX            32     /* ml: 动态 LVGL 组件槽位数 */
 #define SYS_ML_CMD_MAX        384    /* ml: 原始指令最大长度（含括号参数） */
@@ -273,6 +284,10 @@ typedef struct {
     int x, y;                   /* INT_MIN = 居中 */
     int w, h;                   /* 0 = 原始尺寸 */
     int interval_ms;
+    uint16_t *frame_ms;         /* 可选，逐帧原时长；与 interval_ms 的平均值互为校验 */
+    int frame_ms_count;
+    uint32_t frame_ms_total;
+    bool frame_ms_invalid;
 } anim_cfg_t;
 
 typedef struct {
@@ -326,11 +341,24 @@ static ui_binding_t ui_binding_parse(const char *val)
     return bind;
 }
 
+/* 仅真正需要变换的控件才分配，避免每个 ui_part_t 常驻数十字节内部 RAM。 */
+typedef struct {
+    lv_obj_t *source;           /* 隐藏的原控件（快照来源） */
+    uint16_t rotate;            /* 顺时针角度 0..359 */
+    uint8_t mirror;             /* bit0 左右翻转，bit1 上下翻转 */
+    lv_coord_t pivot_x;         /* 相对父容器，名义图层框中心 */
+    lv_coord_t pivot_y;
+    uint8_t *pixels;            /* 变换输出 TRUE_COLOR_ALPHA，PSRAM */
+    uint32_t size;
+    lv_img_dsc_t dsc;
+} ui_view_t;
+
 typedef struct {
     ui_binding_t binding;
     ui_part_kind_t kind;
     lv_obj_t *obj;              /* 控件本身（image 的像素缓冲另存） */
-    bool rtc;                   /* label：按 strftime 每秒刷新 */
+    ui_view_t *view;            /* 有变换时保存快照源、像素与描述符 */
+    uint8_t signal;             /* 绑定设备信号；0 = 静态控件 */
     char fmt[SYS_UI_FMT_MAX];
     img_buf_t buf;              /* [image] PSRAM 像素 */
     lv_img_dsc_t dsc;
@@ -415,6 +443,7 @@ typedef struct {
 typedef struct {
     bool valid;
     bool pinned;                /* [always] 常驻，不被 ul/LRU 卸载 */
+    bool packed;                /* RGB565 全帧 + alpha PackBits，按需解为 RGBA */
     int count;
     int cfg_w, cfg_h;           /* 配置 w/h（资源签名） */
     int cfg_frames;
@@ -427,6 +456,10 @@ typedef struct {
     img_buf_t *mirror[MIRROR_MODE_COUNT];   /* [count]，1=x 2=y 3=xy */
     bool mirror_valid[MIRROR_MODE_COUNT];
     int mirror_count[MIRROR_MODE_COUNT];
+    uint16_t packed_w, packed_h;
+    uint8_t *packed_rgb;        /* count * packed_w * packed_h * 2 */
+    uint8_t **packed_alpha;     /* [count]，每帧独立的 PackBits 透明通道 */
+    uint32_t *packed_alpha_size;
 } anim_cache_t;
 
 /*
@@ -466,6 +499,8 @@ typedef struct {
     size_t added;           /* 基础帧累计字节 */
     size_t mirror_added;    /* 当前镜像模式累计字节 */
     bool room_reserved, streaming, startup, raw_first;
+    bool packed, no_pack;   /* 长动画尝试紧凑全缓存；失败后本次配置改走流式 */
+    uint64_t playback_cycle; /* 流式预取帧所属的时间轴轮次 */
     int64_t started_us;
     uint32_t open_us, read_us, crc_us, copy_us, lcd_us, bytes_read;
 } anim_load_job_t;
@@ -473,6 +508,7 @@ typedef struct {
 typedef enum {
     SYS_CMD_PLAY = 0,
     SYS_CMD_STOP,
+    SYS_CMD_CLEAR,          /* clr:ui|anim|img|all：只隐藏画面，不卸载资源 */
     SYS_CMD_RELOAD,
     SYS_CMD_LIST,
     SYS_CMD_PRELOAD,
@@ -492,8 +528,12 @@ typedef struct {
     sys_cmd_type_t type;
     int index;
     int x, y;                   /* INT_MIN = 使用配置默认值 */
+    int w, h;                   /* 运行时图片尺寸；0 = 原始/配置尺寸 */
     bool mirror_x;
     bool mirror_y;
+    bool overlay;               /* 保留上一画面并叠加到最前 */
+    bool overlay_set;           /* 显式给出叠加参数；省略时保持旧图层行为 */
+    bool show;                  /* pl:img 扩展参数：显示并调整图片，而非仅预载 */
     int times;                  /* 0 = 无限 */
     int stop_frame;             /* >=0：times 播完后的下一轮在该帧暂停 */
     int clean_frame;            /* >=0：times 播完后的下一轮在该帧清除 */
@@ -506,8 +546,13 @@ typedef struct {
     int lv;                     /* 0 = 动图下面，1 = 上面 */
     bool res_inverse;           /* ul:n,<class>,<num>：反选卸载 */
     int event_id;               /* [event] 索引 0..EVT_COUNT-1 */
+    uint8_t clear_mask;         /* SYS_CMD_CLEAR：要隐藏的画面层 */
     char ml_raw[SYS_ML_CMD_MAX];/* ml: 原始指令（在 sys_render 里解析/建控件） */
 } sys_cmd_t;
+
+#define CLEAR_MASK_ANIM 0x01u
+#define CLEAR_MASK_IMG  0x02u
+#define CLEAR_MASK_UI   0x04u
 
 /* ============================ 运行时状态 ============================ */
 static esp_lcd_panel_handle_t s_lcd_panel;
@@ -538,8 +583,19 @@ static int s_anim_frame_count;
 static struct {
     img_buf_t buf[3];
     size_t reserved[3];
-    int mode, visible, ready;
+    int mode, visible, ready, ready_slot;
+    uint64_t ready_cycle;
 } s_stream;
+/* 紧凑全帧缓存的下一帧由渲染核心的低优先级任务预解码，与 SPI 刷屏重叠。 */
+typedef struct {
+    const anim_cache_t *cache;
+    img_buf_t *dst;
+    int frame, mode;
+    uint64_t cycle;
+} anim_pdecode_req_t;
+static anim_pdecode_req_t s_pdecode_req;
+static TaskHandle_t s_pdecode_task;
+static volatile int s_pdecode_state; /* 0 空闲，1 解码中，2 成功，3 失败 */
 /* Built once per playback: per-frame start cluster and exact file size. */
 static struct {
     int anim, count;
@@ -547,6 +603,7 @@ static struct {
     FATFS *fs;
 } s_stream_index;
 static anim_cache_t s_anim_cache[SYS_MAX_ANIMS];         /* 每个动画独立的 PSRAM 缓存 */
+static bool s_anim_no_pack[SYS_MAX_ANIMS];
 static size_t s_anim_cache_bytes;                        /* 所有动画缓存占用（像素字节） */
 static anim_load_job_t s_anim_job;                       /* 后台预加载任务（一次一个） */
 
@@ -556,8 +613,7 @@ static ui_cfg_t s_ml_build;     /* ml:c 临时构建区（避免大结构占任�
 static int s_cur_anim = -1;
 static int s_cur_frame;
 static bool s_anim_active;
-static TickType_t s_next_tick;
-static uint32_t s_anim_interval_ms;
+static uint64_t s_anim_started_us;
 
 static int s_play_times;
 static int s_play_cycles;
@@ -571,6 +627,11 @@ static bool s_uart_ready;
 /* LVGL */
 static lv_disp_t *s_lv_disp;
 static lv_obj_t *s_anim_img;        /* 当前动画的 lv_img 控件 */
+/* 叠加动画时冻结上一帧为整屏背景；仅按需分配 PSRAM。 */
+static uint16_t *s_overlay_pixels;
+static lv_img_dsc_t s_overlay_dsc;
+static lv_obj_t *s_overlay_img;
+static bool s_overlay_captured;
 static bool s_ui_dirty;
 static lv_obj_t *s_splash, *s_splash_logo, *s_splash_progress;
 static uint32_t s_splash_start, s_splash_last;
@@ -602,11 +663,23 @@ static uint8_t *s_boot_dma;
 
 static esp_timer_handle_t s_lv_tick_timer;
 
-/* RTC（ef:1,rtc + cn:rtc,...）：每秒刷新 rtc=1 的描述型文本 */
+/* 信号绑定：时钟按 strftime，设备指标按模板刷新文本或百分比控件。 */
 typedef struct {
     lv_obj_t *obj;
+    uint8_t kind;
+    uint8_t signal;
     char fmt[SYS_UI_FMT_MAX];
-} rtc_label_t;
+} ui_signal_widget_t;
+
+enum {
+    UI_SIGNAL_NONE = 0,
+    UI_SIGNAL_CLOCK,
+    UI_SIGNAL_CPU,
+    UI_SIGNAL_RAM,
+    UI_SIGNAL_PSRAM,
+    UI_SIGNAL_FLASH,
+    UI_SIGNAL_WIFI,
+};
 
 /* [event] U/D/B/O 状态：每个按键独立。
  * B 只有在“已抬起 + D 的 back 完成 + U 的 back 完成”后才执行。 */
@@ -625,9 +698,15 @@ static btn_evt_state_t s_btn_state[EVT_BTN_COUNT];
 
 static bool s_rtc_enabled = true;
 static atomic_bool render_alive;
-static int64_t s_rtc_last_sec;
-static rtc_label_t s_rtc_labels[SYS_RTC_LABELS];
-static int s_rtc_label_count;
+static int64_t s_signal_last_sec;
+static int64_t s_signal_last_us;
+static uint32_t s_signal_idle[2];
+static int s_signal_value[UI_SIGNAL_WIFI + 1];
+static bool s_signal_cpu_primed;
+static int s_signal_flash_percent;
+/* 注册表只保存 GUI 指针和小模板；放大到 PSRAM，给内部 RAM 留出 HTTP 栈空间。 */
+static ui_signal_widget_t *s_signal_widgets;
+static int s_signal_widget_count;
 
 /* 前向声明 */
 static bool sd_mount(void);
@@ -638,10 +717,23 @@ static void anim_cache_release(int idx);
 static void anim_cache_release_all(void);
 static anim_cache_t *anim_cache_ensure(int idx);
 static void anim_stop_playing(bool hide);
+static void anim_packed_decode_wait(void);
+static bool anim_packed_decode_submit(const anim_cache_t *c, int frame,
+                                      img_buf_t *dst, int mode, uint64_t cycle);
+static int anim_packed_decode_poll(void);
+static void anim_packed_decode_worker(void *arg);
 static void img_buf_release(img_buf_t *b);
 static void img_mirror_in_place(img_buf_t *b, bool mirror_x, bool mirror_y);
 static bool img_prepare(img_buf_t *b, int w, int h, bool mirror_x, bool mirror_y);
+static bool image_show_runtime(const sys_cmd_t *cmd);
+static void overlay_hide(void);
+static void composition_clear(void);
 static bool espimg_load(const char *path, img_buf_t *buf);
+static bool ui_part_refresh_view(ui_part_t *part);
+static void ui_part_apply_transform(ui_part_t *part, int rotate, int mirror,
+                                    int pivot_x, int pivot_y);
+static void ui_part_view_release(ui_part_t *part);
+static void ui_transforms_refresh(void);
 static void ui_refresh(void);
 static void ui_debug_stats(void);
 static bool image_build_one(int i);
@@ -661,10 +753,11 @@ static void anim_load_pump(uint32_t budget_ms);
 static void sd_reply(const char *msg);
 static bool ui_parse_desc_file(int idx);
 static void ui_delete_parts(ui_cfg_t *u);
-static void rtc_registry_rebuild(void);
-static void rtc_refresh_labels(bool force);
-static void rtc_tick(void);
-static void ui_show_index(int idx, bool lv_set, int lv);
+static void ui_signal_registry_rebuild(void);
+static void ui_signal_refresh(bool force);
+static void ui_signal_tick(void);
+static void ui_show_index(int idx, bool lv_set, int lv, int x, int y,
+                          bool overlay, bool overlay_set);
 static void ui_log_mem(const char *what);
 static void lv_fs_selftest(void);
 static void event_apply(int ev_id);
@@ -738,6 +831,37 @@ static int parse_int_or(const char *s, int def)
 {
     long v;
     return parse_long(s, &v) ? (int)v : def;
+}
+
+static bool ascii_ieq(const char *a, const char *b);
+
+/* 逗号分字段；保留空字段（空坐标表示沿用默认位置）。 */
+static int split_csv(char *s, char **fields, int max)
+{
+    int n = 0;
+    fields[n++] = trim_ws(s);
+    for (char *p = s; *p != '\0' && n < max; p++) {
+        if (*p == ',') {
+            *p = '\0';
+            fields[n++] = trim_ws(p + 1);
+        }
+    }
+    return n;
+}
+
+static bool parse_switch(const char *s, bool *out)
+{
+    if (ascii_ieq(s, "1") || ascii_ieq(s, "on") || ascii_ieq(s, "true") ||
+        ascii_ieq(s, "yes") || ascii_ieq(s, "ov") || ascii_ieq(s, "overlay")) {
+        *out = true;
+        return true;
+    }
+    if (ascii_ieq(s, "0") || ascii_ieq(s, "off") || ascii_ieq(s, "false") ||
+        ascii_ieq(s, "no") || ascii_ieq(s, "n")) {
+        *out = false;
+        return true;
+    }
+    return false;
 }
 
 /* 十进制解析（parse_long 用 base=0，会把 "09" 当非法八进制） */
@@ -1557,7 +1681,9 @@ typedef struct {
     lv_label_long_mode_t long_mode;
     char text[96];
     bool has_text;
-    bool rtc;
+    uint8_t signal;
+    int rotate;
+    uint8_t mirror;
     int zoom;
     int min, max, value;
     char src[SYS_DIR_MAX];
@@ -1639,6 +1765,17 @@ static int ui_section_kind(const char *name)
     return UI_SEC_NONE;
 }
 
+static int ui_signal_kind(const char *name)
+{
+    if (ascii_ieq(name, "clock") || ascii_ieq(name, "time")) return UI_SIGNAL_CLOCK;
+    if (ascii_ieq(name, "cpu")) return UI_SIGNAL_CPU;
+    if (ascii_ieq(name, "ram")) return UI_SIGNAL_RAM;
+    if (ascii_ieq(name, "psram")) return UI_SIGNAL_PSRAM;
+    if (ascii_ieq(name, "flash")) return UI_SIGNAL_FLASH;
+    if (ascii_ieq(name, "wifi")) return UI_SIGNAL_WIFI;
+    return UI_SIGNAL_NONE;
+}
+
 static void ui_section_init(ui_section_t *s, int kind)
 {
     memset(s, 0, sizeof(*s));
@@ -1715,8 +1852,17 @@ static void ui_section_set(ui_section_t *s, const char *key, const char *val)
     } else if (ascii_ieq(key, "text")) {
         snprintf(s->text, sizeof(s->text), "%s", val);
         s->has_text = true;
+    } else if (ascii_ieq(key, "signal")) {
+        s->signal = (uint8_t)ui_signal_kind(val);
     } else if (ascii_ieq(key, "rtc")) {
-        s->rtc = parse_int_or(val, 0) != 0;
+        if (parse_int_or(val, 0) != 0) s->signal = UI_SIGNAL_CLOCK;
+    } else if (ascii_ieq(key, "rotate")) {
+        if (parse_long(val, &v) && v >= 0 && v <= 359) s->rotate = (int)v;
+    } else if (ascii_ieq(key, "mirror")) {
+        if (ascii_ieq(val, "x")) s->mirror = 1;
+        else if (ascii_ieq(val, "y")) s->mirror = 2;
+        else if (ascii_ieq(val, "xy") || ascii_ieq(val, "yx")) s->mirror = 3;
+        else if (*val == '\0' || ascii_ieq(val, "none")) s->mirror = 0;
     } else if (ascii_ieq(key, "src")) {
         snprintf(s->src, sizeof(s->src), "%s", val);
     } else if (ascii_ieq(key, "zoom")) {
@@ -1782,7 +1928,7 @@ static void ui_apply_box_style(lv_obj_t *o, const ui_section_t *s)
     }
 }
 
-/* 创建 [label]：text 可为 strftime 格式（rtc=1 时每秒刷新） */
+/* 创建 [label]：signal=clock 时 text 为 strftime 格式，其余信号由刷新器写入。 */
 static lv_obj_t *ui_make_label(lv_obj_t *parent, const ui_section_t *s,
                                ui_part_t *part)
 {
@@ -1793,7 +1939,7 @@ static lv_obj_t *ui_make_label(lv_obj_t *parent, const ui_section_t *s,
 
     const char *txt = s->has_text ? s->text : "";
     char now_buf[96];
-    if (s->rtc) {
+    if (s->signal == UI_SIGNAL_CLOCK) {
         time_t now = time(NULL);
         struct tm tmv;
         localtime_r(&now, &tmv);
@@ -1821,9 +1967,220 @@ static lv_obj_t *ui_make_label(lv_obj_t *parent, const ui_section_t *s,
     lv_obj_set_pos(o, x, y);
 
     part->kind = UI_PART_LABEL;
-    part->rtc = s->rtc;
+    part->signal = s->signal;
     snprintf(part->fmt, sizeof(part->fmt), "%s", s->has_text ? s->text : "");
     return o;
+}
+
+static void ui_part_view_release(ui_part_t *part)
+{
+    if (part->view != NULL) {
+        if (part->view->pixels != NULL) {
+            heap_caps_free(part->view->pixels);
+        }
+        heap_caps_free(part->view);
+        part->view = NULL;
+    }
+}
+
+/*
+ * 把原控件快照成 RGB565+alpha，再用最近邻逆映射做镜像和顺时针旋转。
+ * 先镜像后旋转，绕名义图层框中心；输出图只覆盖变换后的有界矩形。
+ * 全屏矩形旋转时峰值约需 0.5 MiB PSRAM；分配失败由调用方保留原控件。
+ */
+static bool ui_part_render_pixels(ui_part_t *part, lv_obj_t *src,
+                                  int *origin_x, int *origin_y)
+{
+    ui_view_t *view = part != NULL ? part->view : NULL;
+    if (view == NULL || src == NULL) {
+        return false;
+    }
+    uint32_t snap_size = lv_snapshot_buf_size_needed(
+        src, LV_IMG_CF_TRUE_COLOR_ALPHA);
+    if (snap_size == 0 || snap_size > 1024u * 1024u) {
+        ESP_LOGW(TAG, "transform: invalid snapshot size %lu",
+                 (unsigned long)snap_size);
+        return false;
+    }
+    uint8_t *snap = heap_caps_malloc(snap_size, IMAGE_MEMORY_CAPS);
+    if (snap == NULL) {
+        ESP_LOGW(TAG, "transform: snapshot alloc %lu failed",
+                 (unsigned long)snap_size);
+        return false;
+    }
+    lv_img_dsc_t src_dsc;
+    if (lv_snapshot_take_to_buf(src, LV_IMG_CF_TRUE_COLOR_ALPHA, &src_dsc,
+                                snap, snap_size) != LV_RES_OK) {
+        heap_caps_free(snap);
+        ESP_LOGW(TAG, "transform: snapshot failed");
+        return false;
+    }
+
+    int sw = src_dsc.header.w;
+    int sh = src_dsc.header.h;
+    lv_area_t obj_area, parent_area;
+    lv_obj_get_coords(src, &obj_area);
+    lv_obj_get_coords(lv_obj_get_parent(src), &parent_area);
+    lv_coord_t ext = _lv_obj_get_ext_draw_size(src);
+    float pivot_sx = (float)view->pivot_x -
+                     (float)(obj_area.x1 - ext - parent_area.x1);
+    float pivot_sy = (float)view->pivot_y -
+                     (float)(obj_area.y1 - ext - parent_area.y1);
+
+    float sign_x = (view->mirror & 1) ? -1.0f : 1.0f;
+    float sign_y = (view->mirror & 2) ? -1.0f : 1.0f;
+    float radians = (float)(view->rotate % 360) * 3.1415926535897932f / 180.0f;
+    float cs = (view->rotate % 360) == 0 ? 1.0f : cosf(radians);
+    float sn = (view->rotate % 360) == 0 ? 0.0f : sinf(radians);
+    float us[4] = { -pivot_sx, (float)sw - pivot_sx,
+                    -pivot_sx, (float)sw - pivot_sx };
+    float vs[4] = { -pivot_sy, -pivot_sy,
+                    (float)sh - pivot_sy, (float)sh - pivot_sy };
+    float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+    for (int k = 0; k < 4; k++) {
+        float mx = us[k] * sign_x;
+        float my = vs[k] * sign_y;
+        float tx = mx * cs - my * sn;
+        float ty = mx * sn + my * cs;
+        if (tx < min_x) min_x = tx;
+        if (tx > max_x) max_x = tx;
+        if (ty < min_y) min_y = ty;
+        if (ty > max_y) max_y = ty;
+    }
+    int x0 = (int)floorf(min_x + 0.0001f);
+    int x1 = (int)ceilf(max_x - 0.0001f);
+    int y0 = (int)floorf(min_y + 0.0001f);
+    int y1 = (int)ceilf(max_y - 0.0001f);
+    int ow = x1 - x0;
+    int oh = y1 - y0;
+    if (ow <= 0 || oh <= 0 || ow > 1024 || oh > 1024) {
+        heap_caps_free(snap);
+        ESP_LOGW(TAG, "transform: invalid view %dx%d", ow, oh);
+        return false;
+    }
+    uint32_t need = (uint32_t)ow * (uint32_t)oh * 3u;
+    if (need > view->size) {
+        uint8_t *grown = heap_caps_malloc(need, IMAGE_MEMORY_CAPS);
+        if (grown == NULL) {
+            heap_caps_free(snap);
+            ESP_LOGW(TAG, "transform: view alloc %lu failed",
+                     (unsigned long)need);
+            return false;
+        }
+        if (view->pixels != NULL) {
+            heap_caps_free(view->pixels);
+        }
+        view->pixels = grown;
+        view->size = need;
+    }
+    uint8_t *dst = view->pixels;
+    memset(dst, 0, need);
+    const uint8_t *src_px = (const uint8_t *)src_dsc.data;
+    for (int oy = 0; oy < oh; oy++) {
+        for (int ox = 0; ox < ow; ox++) {
+            /* 目标像素中心反向旋转，再反向镜像，找到源图最近邻。 */
+            float dx = (float)(x0 + ox) + 0.5f;
+            float dy = (float)(y0 + oy) + 0.5f;
+            float rx = dx * cs + dy * sn;
+            float ry = -dx * sn + dy * cs;
+            float fx = rx * sign_x + pivot_sx;
+            float fy = ry * sign_y + pivot_sy;
+            int sx = (int)floorf(fx);
+            int sy = (int)floorf(fy);
+            if (sx < 0 || sx >= sw || sy < 0 || sy >= sh) {
+                continue;
+            }
+            memcpy(dst + ((size_t)oy * (size_t)ow + (size_t)ox) * 3u,
+                   src_px + ((size_t)sy * (size_t)sw + (size_t)sx) * 3u, 3u);
+        }
+    }
+    heap_caps_free(snap);
+
+    memset(&view->dsc, 0, sizeof(view->dsc));
+    view->dsc.header.always_zero = 0;
+    view->dsc.header.reserved = 0;
+    view->dsc.header.w = (uint32_t)ow;
+    view->dsc.header.h = (uint32_t)oh;
+    view->dsc.header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA;
+    view->dsc.data_size = need;
+    view->dsc.data = dst;
+    *origin_x = x0;
+    *origin_y = y0;
+    return true;
+}
+
+static void ui_part_apply_transform(ui_part_t *part, int rotate, int mirror,
+                                    int pivot_x, int pivot_y)
+{
+    if (part == NULL || part->obj == NULL || part->view != NULL ||
+        ((rotate %= 360) == 0 && mirror == 0)) {
+        return;
+    }
+    part->view = heap_caps_calloc(1, sizeof(*part->view), MALLOC_CAP_INTERNAL |
+                                                         MALLOC_CAP_8BIT);
+    if (part->view == NULL) {
+        ESP_LOGW(TAG, "transform: state alloc failed");
+        return;
+    }
+    part->view->rotate = (uint16_t)rotate;
+    part->view->mirror = (uint8_t)mirror;
+    part->view->pivot_x = (lv_coord_t)pivot_x;
+    part->view->pivot_y = (lv_coord_t)pivot_y;
+    int origin_x = 0, origin_y = 0;
+    if (!ui_part_render_pixels(part, part->obj, &origin_x, &origin_y)) {
+        ui_part_view_release(part);
+        return;
+    }
+    lv_obj_t *src = part->obj;
+    lv_obj_t *view = lv_img_create(lv_obj_get_parent(src));
+    if (view == NULL) {
+        ui_part_view_release(part);
+        return;
+    }
+    bool was_hidden = lv_obj_has_flag(src, LV_OBJ_FLAG_HIDDEN);
+    lv_img_set_src(view, &part->view->dsc);
+    lv_obj_set_pos(view, part->view->pivot_x + origin_x,
+                   part->view->pivot_y + origin_y);
+    if (was_hidden) {
+        lv_obj_add_flag(view, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_add_flag(src, LV_OBJ_FLAG_HIDDEN);
+    part->view->source = src;
+    part->obj = view;
+}
+
+/* 动态信号改动原控件后重拍；保留 view 的绑定状态、移动位移与层级。 */
+static bool ui_part_refresh_view(ui_part_t *part)
+{
+    if (part == NULL || part->view == NULL || part->view->source == NULL ||
+        part->obj == NULL) {
+        return false;
+    }
+    int origin_x = 0, origin_y = 0;
+    if (!ui_part_render_pixels(part, part->view->source, &origin_x, &origin_y)) {
+        return false;
+    }
+    lv_img_set_src(part->obj, &part->view->dsc);
+    lv_obj_set_pos(part->obj, part->view->pivot_x + origin_x,
+                   part->view->pivot_y + origin_y);
+    return true;
+}
+
+static void ui_transforms_refresh(void)
+{
+    for (int i = 0; i < SYS_MAX_UIS; i++) {
+        ui_cfg_t *u = &s_cfg.uis[i];
+        if (!u->valid || !u->from_file) {
+            continue;
+        }
+        for (int p = 0; p < u->part_count; p++) {
+            ui_part_t *part = &u->parts[p];
+            if (part->view != NULL && part->view->source != NULL &&
+                part->signal != UI_SIGNAL_NONE) {
+                (void)ui_part_refresh_view(part);
+            }
+        }
+    }
 }
 
 static void ui_section_finalize(ui_cfg_t *u, const ui_section_t *s, lv_obj_t *parent)
@@ -1965,7 +2322,8 @@ static void ui_section_finalize(ui_cfg_t *u, const ui_section_t *s, lv_obj_t *pa
         lv_obj_set_size(o, (lv_coord_t)(w > 0 ? w : 80),
                         (lv_coord_t)(h > 0 ? h : 36));
         lv_obj_set_pos(o, (lv_coord_t)x, (lv_coord_t)y);
-        if (s->has_text && s->text[0] != '\0') {
+        if ((s->has_text && s->text[0] != '\0') ||
+            s->signal != UI_SIGNAL_NONE) {
             lv_obj_t *lbl = lv_label_create(o);
             lv_obj_set_style_text_font(lbl, ui_font_pick(s->font), 0);
             lv_obj_set_style_text_color(
@@ -1990,8 +2348,18 @@ static void ui_section_finalize(ui_cfg_t *u, const ui_section_t *s, lv_obj_t *pa
         lv_obj_set_style_opa(o, (lv_opa_t)s->opa, 0);
     }
     part->obj = o;
+    part->signal = s->signal;
+    snprintf(part->fmt, sizeof(part->fmt), "%s", s->has_text ? s->text : "");
     part->binding = s->binding;
+    lv_obj_update_layout(o);
+    int nominal_w = (s->has_w && s->w > 0) ? s->w : (int)lv_obj_get_width(o);
+    int nominal_h = (s->has_h && s->h > 0) ? s->h : (int)lv_obj_get_height(o);
+    int pivot_x = x + nominal_w / 2;
+    int pivot_y = y + nominal_h / 2;
     u->part_count++;
+    if (s->rotate != 0 || s->mirror != 0) {
+        ui_part_apply_transform(part, s->rotate, s->mirror, pivot_x, pivot_y);
+    }
 }
 
 /* 读取并创建 [ui:idx] 的描述文件；容器默认隐藏，等待 su:idx */
@@ -2075,6 +2443,7 @@ static void ui_delete_parts(ui_cfg_t *u)
     }
     for (int i = 0; i < u->part_count; i++) {
         img_buf_release(&u->parts[i].buf);
+        ui_part_view_release(&u->parts[i]);
     }
     u->part_count = 0;
     u->from_file = false;
@@ -2326,7 +2695,11 @@ static void ml_destroy_slot(int i, const char *why)
     if (c->obj != NULL) {
         lv_obj_del(c->obj);
     }
+    if (c->part.view != NULL && c->part.view->source != NULL) {
+        lv_obj_del(c->part.view->source);
+    }
     img_buf_release(&c->part.buf);
+    ui_part_view_release(&c->part);
     memset(c, 0, sizeof(*c));
     ESP_LOGD(TAG, "ml: destroyed #%d (%s)", num, why != NULL ? why : "cmd");
 }
@@ -2584,10 +2957,140 @@ static void ml_tick(void)
     }
 }
 
-/* 重新收集所有 rtc=1 的 label（对象删除后必须重建，避免悬空指针） */
-static void rtc_registry_rebuild(void)
+static const char *ui_signal_name(uint8_t signal)
 {
-    s_rtc_label_count = 0;
+    switch (signal) {
+    case UI_SIGNAL_CPU: return "CPU";
+    case UI_SIGNAL_RAM: return "RAM";
+    case UI_SIGNAL_PSRAM: return "PSRAM";
+    case UI_SIGNAL_FLASH: return "Flash";
+    case UI_SIGNAL_WIFI: return "Wi-Fi";
+    default: return "";
+    }
+}
+
+static int ui_signal_usage(size_t total, size_t free_bytes)
+{
+    if (total == 0 || free_bytes >= total) {
+        return 0;
+    }
+    return (int)(((uint64_t)(total - free_bytes) * 100 + total / 2) / total);
+}
+
+/* 一次采样覆盖双核：空闲任务的运行时间相对经过时间越多，CPU 越空闲。 */
+static void ui_signal_sample_metrics(void)
+{
+    int64_t now_us = esp_timer_get_time();
+    uint32_t idle0 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(0);
+    uint32_t idle1 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(1);
+    if (!s_signal_cpu_primed) {
+        s_signal_cpu_primed = true;
+        s_signal_idle[0] = idle0;
+        s_signal_idle[1] = idle1;
+        s_signal_last_us = now_us;
+        s_signal_value[UI_SIGNAL_CPU] = 0;
+    } else if (now_us - s_signal_last_us >= 1000000) {
+        uint64_t elapsed_us = (uint64_t)(now_us - s_signal_last_us);
+        uint64_t idle_us = (uint64_t)(uint32_t)(idle0 - s_signal_idle[0]) +
+                           (uint64_t)(uint32_t)(idle1 - s_signal_idle[1]);
+        uint64_t total_us = elapsed_us * 2;
+        uint64_t busy_us = total_us > idle_us ? total_us - idle_us : 0;
+        if (busy_us > total_us) busy_us = total_us;
+        s_signal_value[UI_SIGNAL_CPU] =
+            total_us ? (int)((busy_us * 100 + total_us / 2) / total_us) : 0;
+        s_signal_idle[0] = idle0;
+        s_signal_idle[1] = idle1;
+        s_signal_last_us = now_us;
+    }
+
+    size_t ram_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t ram_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_signal_value[UI_SIGNAL_RAM] = ui_signal_usage(ram_total, ram_free);
+    s_signal_value[UI_SIGNAL_PSRAM] = ui_signal_usage(psram_total, psram_free);
+
+    static bool flash_ready;
+    if (!flash_ready) {
+        flash_ready = true;
+        const esp_partition_t *part = esp_ota_get_running_partition();
+        if (part != NULL && part->size > 0) {
+            esp_partition_pos_t pos = {
+                .offset = (uint32_t)part->address,
+                .size = (uint32_t)part->size,
+            };
+            esp_image_metadata_t meta = {0};
+            if (esp_image_get_metadata(&pos, &meta) == ESP_OK && meta.image_len > 0) {
+                s_signal_flash_percent =
+                    (int)(((uint64_t)meta.image_len * 100 + part->size / 2) / part->size);
+                if (s_signal_flash_percent > 100) s_signal_flash_percent = 100;
+            }
+        }
+    }
+    s_signal_value[UI_SIGNAL_FLASH] = s_signal_flash_percent;
+
+    int rssi = network_wifi_rssi();
+    int wifi = rssi <= -100 ? 0 : rssi >= -50 ? 100 : (rssi + 100) * 2;
+    s_signal_value[UI_SIGNAL_WIFI] = wifi;
+}
+
+static void ui_signal_format_text(const ui_signal_widget_t *w, char *out,
+                                  size_t cap, const struct tm *tmv)
+{
+    if (cap == 0) {
+        return;
+    }
+    if (w->signal == UI_SIGNAL_CLOCK) {
+        if (tmv->tm_year < 120) {
+            snprintf(out, cap, "--:--");
+        } else if (strftime(out, cap, w->fmt, tmv) <= 0) {
+            out[0] = '\0';
+        }
+        return;
+    }
+
+    const char *fmt = w->fmt[0] != '\0' ? w->fmt : "{name} {value}%";
+    const char *name = ui_signal_name(w->signal);
+    char number[16];
+    snprintf(number, sizeof(number), "%d", s_signal_value[w->signal]);
+    size_t used = 0;
+    const char *p = fmt;
+    while (*p != '\0' && used + 1 < cap) {
+        const char *insert = NULL;
+        size_t skip = 0;
+        if (strncmp(p, "{value}", 7) == 0) {
+            insert = number;
+            skip = 7;
+        } else if (strncmp(p, "{name}", 6) == 0) {
+            insert = name;
+            skip = 6;
+        }
+        if (insert != NULL) {
+            size_t len = strlen(insert);
+            if (len > cap - 1 - used) len = cap - 1 - used;
+            memcpy(out + used, insert, len);
+            used += len;
+            p += skip;
+        } else {
+            out[used++] = *p++;
+        }
+    }
+    out[used] = '\0';
+}
+
+/* 重新收集信号控件；对象删除后重建，避免留下悬空指针。 */
+static void ui_signal_registry_rebuild(void)
+{
+    s_signal_widget_count = 0;
+    if (s_signal_widgets == NULL) {
+        s_signal_widgets = heap_caps_calloc(SYS_SIGNAL_WIDGETS,
+                                            sizeof(*s_signal_widgets),
+                                            IMAGE_MEMORY_CAPS);
+        if (s_signal_widgets == NULL) {
+            ESP_LOGE(TAG, "signal widgets alloc failed");
+            return;
+        }
+    }
     for (int i = 0; i < SYS_MAX_UIS; i++) {
         ui_cfg_t *u = &s_cfg.uis[i];
         if (!u->valid || !u->from_file) {
@@ -2595,54 +3098,185 @@ static void rtc_registry_rebuild(void)
         }
         for (int p = 0; p < u->part_count; p++) {
             ui_part_t *part = &u->parts[p];
-            if (part->kind != UI_PART_LABEL || !part->rtc || part->obj == NULL) {
+            if (part->signal == UI_SIGNAL_NONE || part->obj == NULL) {
                 continue;
             }
-            if (s_rtc_label_count >= SYS_RTC_LABELS) {
-                ESP_LOGW(TAG, "RTC labels > %d, extra ignored", SYS_RTC_LABELS);
+            lv_obj_t *control = part->view != NULL ? part->view->source : part->obj;
+            lv_obj_t *target = NULL;
+            if (part->kind == UI_PART_LABEL) {
+                target = control;
+            } else if (part->kind == UI_PART_BUTTON) {
+                target = lv_obj_get_child(control, 0);
+            } else if (part->kind == UI_PART_BAR || part->kind == UI_PART_ARC) {
+                target = control;
+            } else {
+                continue;
+            }
+            if (target == NULL || part->signal > UI_SIGNAL_WIFI) {
+                continue;
+            }
+            if (s_signal_widget_count >= SYS_SIGNAL_WIDGETS) {
+                ESP_LOGW(TAG, "signal widgets > %d, extra ignored", SYS_SIGNAL_WIDGETS);
                 return;
             }
-            s_rtc_labels[s_rtc_label_count].obj = part->obj;
-            snprintf(s_rtc_labels[s_rtc_label_count].fmt, SYS_UI_FMT_MAX, "%s",
-                     part->fmt);
-            s_rtc_label_count++;
+            ui_signal_widget_t *w = &s_signal_widgets[s_signal_widget_count++];
+            w->obj = target;
+            w->kind = (uint8_t)part->kind;
+            w->signal = part->signal;
+            snprintf(w->fmt, sizeof(w->fmt), "%s", part->fmt);
         }
     }
+    if (s_signal_widget_count == 0) {
+        s_signal_cpu_primed = false;
+    } else if (!s_signal_cpu_primed) {
+        ui_signal_sample_metrics();
+    }
+    ui_signal_refresh(false);
 }
 
-static void rtc_refresh_labels(bool force)
+static void ui_signal_refresh(bool force)
 {
-    if ((!s_rtc_enabled && !force) || s_rtc_label_count == 0) {
+    if (s_signal_widget_count == 0) {
         return;
     }
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
-    for (int i = 0; i < s_rtc_label_count; i++) {
-        char buf[96];
-        if (tmv.tm_year < 120) {
-            lv_label_set_text(s_rtc_labels[i].obj, "--:--");
-        } else if (strftime(buf, sizeof(buf), s_rtc_labels[i].fmt, &tmv) > 0) {
-            lv_label_set_text(s_rtc_labels[i].obj, buf);
+    for (int i = 0; i < s_signal_widget_count; i++) {
+        ui_signal_widget_t *w = &s_signal_widgets[i];
+        if (w->signal == UI_SIGNAL_CLOCK) {
+            if (!s_rtc_enabled && !force) {
+                continue;
+            }
+        }
+        if (w->kind == UI_PART_LABEL || w->kind == UI_PART_BUTTON) {
+            char buf[96];
+            ui_signal_format_text(w, buf, sizeof(buf), &tmv);
+            lv_label_set_text(w->obj, buf);
+        } else if (w->kind == UI_PART_BAR) {
+            lv_bar_set_value(w->obj, s_signal_value[w->signal], LV_ANIM_OFF);
+        } else if (w->kind == UI_PART_ARC) {
+            lv_arc_set_value(w->obj, s_signal_value[w->signal]);
+        }
+    }
+    ui_transforms_refresh();
+}
+
+/* 渲染任务每轮调用：时钟跨秒刷新，设备指标每秒采样。 */
+static void ui_signal_tick(void)
+{
+    if (s_signal_widget_count == 0) {
+        return;
+    }
+    int64_t now_sec = (int64_t)time(NULL);
+    int64_t now_us = esp_timer_get_time();
+    bool clock_due = s_rtc_enabled && now_sec != s_signal_last_sec;
+    bool metrics_due = !s_signal_cpu_primed ||
+                       now_us - s_signal_last_us >= 1000000;
+    if (!clock_due && !metrics_due) {
+        return;
+    }
+    if (clock_due) {
+        s_signal_last_sec = now_sec;
+    }
+    if (metrics_due) {
+        ui_signal_sample_metrics();
+    }
+    ui_signal_refresh(false);
+}
+
+/* 把当前已渲染整屏复制到独立 PSRAM 像素，供叠加动画作为冻结底图。 */
+static bool overlay_capture(void)
+{
+    s_overlay_captured = false;
+    if (s_lv_disp == NULL || s_lcd_fb == NULL) {
+        return false;
+    }
+    ui_refresh();
+    lv_refr_now(s_lv_disp);
+    ui_flush_pending();
+    if (s_overlay_pixels == NULL) {
+        s_overlay_pixels = heap_caps_malloc(LCD_H_RES * LCD_V_RES * sizeof(uint16_t),
+                                            IMAGE_MEMORY_CAPS);
+        if (s_overlay_pixels == NULL) {
+            ESP_LOGW(TAG, "overlay: no PSRAM for %u byte backdrop",
+                     (unsigned)(LCD_H_RES * LCD_V_RES * sizeof(uint16_t)));
+            return false;
+        }
+    }
+    memcpy(s_overlay_pixels, s_lcd_fb, LCD_H_RES * LCD_V_RES * sizeof(uint16_t));
+    s_overlay_captured = true;
+    return true;
+}
+
+static void overlay_activate(void)
+{
+    if (!s_overlay_captured || s_overlay_pixels == NULL) {
+        return;
+    }
+    if (s_overlay_img == NULL) {
+        s_overlay_img = lv_img_create(lv_scr_act());
+        s_overlay_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+        s_overlay_dsc.header.always_zero = 0;
+        s_overlay_dsc.header.reserved = 0;
+        s_overlay_dsc.header.w = LCD_H_RES;
+        s_overlay_dsc.header.h = LCD_V_RES;
+        s_overlay_dsc.data_size = LCD_H_RES * LCD_V_RES * sizeof(uint16_t);
+        s_overlay_dsc.data = (const uint8_t *)s_overlay_pixels;
+        lv_img_set_src(s_overlay_img, &s_overlay_dsc);
+        lv_obj_set_pos(s_overlay_img, 0, 0);
+    } else {
+        lv_img_set_src(s_overlay_img, &s_overlay_dsc);
+    }
+    lv_obj_clear_flag(s_overlay_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_background(s_overlay_img);
+    lv_obj_invalidate(s_overlay_img);
+    s_overlay_captured = false;
+    ESP_LOGI(TAG, "overlay: backdrop frozen (%d/%d layers kept underneath)",
+             (int)SYS_MAX_UIS, (int)SYS_MAX_IMAGES);
+}
+
+static void overlay_hide(void)
+{
+    s_overlay_captured = false;
+    if (s_overlay_img != NULL) {
+        lv_obj_add_flag(s_overlay_img, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* 选择性地隐藏显示层；缓存、资源索引和动态组件都保留，便于再次显示。 */
+static void composition_clear_mask(uint8_t mask)
+{
+    if (mask & CLEAR_MASK_ANIM) {
+        overlay_hide();
+        if (s_anim_img != NULL) {
+            anim_stop_playing(true);
+        }
+    }
+    if (mask & CLEAR_MASK_UI) {
+        for (int i = 0; i < SYS_MAX_UIS; i++) {
+            if (s_cfg.uis[i].obj != NULL) {
+                lv_obj_add_flag(s_cfg.uis[i].obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+    if (mask & CLEAR_MASK_IMG) {
+        for (int i = 0; i < SYS_MAX_IMAGES; i++) {
+            if (s_cfg.images[i].obj != NULL) {
+                lv_obj_add_flag(s_cfg.images[i].obj, LV_OBJ_FLAG_HIDDEN);
+            }
         }
     }
 }
 
-/* 渲染任务每轮调用：跨秒时刷新时间文本 */
-static void rtc_tick(void)
+/* 显式 ov=0 时替换画面：隐藏旧显示层，停止旧动画（不卸载缓存）。 */
+static void composition_clear(void)
 {
-    if (!s_rtc_enabled || s_rtc_label_count == 0) {
-        return;
-    }
-    int64_t now = (int64_t)time(NULL);
-    if (now == s_rtc_last_sec) {
-        return;
-    }
-    s_rtc_last_sec = now;
-    rtc_refresh_labels(false);
+    composition_clear_mask(CLEAR_MASK_ANIM | CLEAR_MASK_IMG | CLEAR_MASK_UI);
 }
 
-static void ui_show_index(int idx, bool lv_set, int lv)
+static void ui_show_index(int idx, bool lv_set, int lv, int x, int y,
+                          bool overlay, bool overlay_set)
 {
     if (!s_cfg.loaded || idx < 0 || idx >= SYS_MAX_UIS ||
         !s_cfg.uis[idx].valid) {
@@ -2661,40 +3295,53 @@ static void ui_show_index(int idx, bool lv_set, int lv)
         level = 0;
     }
 
-    /* 描述型界面互斥显示；旧 lab 只做显示（不影响别人） */
-    for (int i = 0; i < SYS_MAX_UIS; i++) {
-        ui_cfg_t *o = &s_cfg.uis[i];
-        if (i == idx || !o->valid || !o->from_file || o->obj == NULL) {
-            continue;
-        }
-        lv_obj_add_flag(o->obj, LV_OBJ_FLAG_HIDDEN);
-    }
-    lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
-
-    /* 图层：lv=1 在最前（动图上面）；lv=0 放到动图图层正下方。
-     * move_to_index 先摘除再插入，目标索引要按当前相对顺序修正。 */
-    if (level == 1) {
+    if (overlay_set && overlay) {
+        /* ov=1：保留其他控件（含运行中的动画），当前界面叠到最前。 */
+        lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(u->obj, x, y);
         lv_obj_move_foreground(u->obj);
-    } else if (s_anim_img != NULL) {
-        int32_t ai = (int32_t)lv_obj_get_index(s_anim_img);
-        int32_t ui_i = (int32_t)lv_obj_get_index(u->obj);
-        int32_t target = (ui_i < ai) ? ai - 1 : ai;
-        lv_obj_move_to_index(u->obj, target);
+    } else if (overlay_set) {
+        /* 显式 ov=0：替换画面；界面层独占显示，位置为扩展参数。 */
+        composition_clear();
+        lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(u->obj, x, y);
+        lv_obj_move_foreground(u->obj);
+    } else {
+        /* 旧 su:<idx>[,lv]：保持互斥界面与动图上下层旧行为。 */
+        overlay_hide();
+        for (int i = 0; i < SYS_MAX_UIS; i++) {
+            ui_cfg_t *o = &s_cfg.uis[i];
+            if (i == idx || !o->valid || !o->from_file || o->obj == NULL) {
+                continue;
+            }
+            lv_obj_add_flag(o->obj, LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_clear_flag(u->obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(u->obj, 0, 0);
+
+        /* lv=1 在最前（动图上面）；lv=0 放到动图图层正下方。 */
+        if (level == 1) {
+            lv_obj_move_foreground(u->obj);
+        } else if (s_anim_img != NULL) {
+            int32_t ai = (int32_t)lv_obj_get_index(s_anim_img);
+            int32_t ui_i = (int32_t)lv_obj_get_index(u->obj);
+            int32_t target = (ui_i < ai) ? ai - 1 : ai;
+            lv_obj_move_to_index(u->obj, target);
+        }
     }
 
-    if (s_rtc_enabled) {
-        rtc_refresh_labels(true);
-    }
+    ui_signal_refresh(s_rtc_enabled);
     /* LVGL 刷新定时器可能还没到期：强制整屏渲染，保证 su 立即上屏 */
     ui_refresh();
     lv_obj_invalidate(lv_scr_act());
     lv_refr_now(s_lv_disp);
     ui_flush_pending();
 
-    ESP_LOGI(TAG, "show ui[%d] '%s' (%d object(s), %s) lv=%d (%s animation)",
+    ESP_LOGI(TAG, "show ui[%d] '%s' (%d object(s), %s) lv=%d (%s animation) pos=(%d,%d) mode=%s",
              idx, u->name[0] != '\0' ? u->name : (u->from_file ? u->dir : u->lab),
              u->part_count, u->from_file ? "file" : "label",
-             level, level ? "above" : "below");
+             level, level ? "above" : "below", x, y,
+             !overlay_set ? "legacy" : overlay ? "overlay" : "replace");
     if (u->from_file && s_anim_img != NULL) {
         ESP_LOGI(TAG, "z-order: ui index=%u, anim index=%u (larger = front)",
                  (unsigned)lv_obj_get_index(u->obj),
@@ -2731,6 +3378,14 @@ static void ui_delete_dynamic(void)
         lv_obj_del(s_anim_img);
         s_anim_img = NULL;
     }
+    if (s_overlay_img != NULL) {
+        lv_obj_del(s_overlay_img);
+        s_overlay_img = NULL;
+    }
+    free(s_overlay_pixels);
+    s_overlay_pixels = NULL;
+    s_overlay_captured = false;
+    memset(&s_overlay_dsc, 0, sizeof(s_overlay_dsc));
     /* 上位机动态组件随配置重建一起清掉（对象挂在 scr 上，不会自动删） */
     ml_clear_all();
     for (int i = 0; i < SYS_MAX_IMAGES; i++) {
@@ -2744,7 +3399,7 @@ static void ui_delete_dynamic(void)
     for (int i = 0; i < SYS_MAX_UIS; i++) {
         ui_delete_parts(&s_cfg.uis[i]);
     }
-    rtc_registry_rebuild();
+    ui_signal_registry_rebuild();
 }
 
 /* 加载并创建单个 [img:X]（pl:img 也用它重建被 ul 卸载的图片） */
@@ -2795,6 +3450,64 @@ static bool image_build_one(int i)
     return true;
 }
 
+/* pl:img 扩展参数：重新读原图、按运行时尺寸/镜像缩放，显示在最前。
+ * 只在命令带扩展字段时调用，原本的 pl:img,<idx> 仍仅预载。 */
+static bool image_show_runtime(const sys_cmd_t *cmd)
+{
+    int i = cmd->res_num;
+    if (i < 0 || i >= SYS_MAX_IMAGES || !s_cfg.images[i].valid) {
+        ESP_LOGW(TAG, "pl:img,%d: invalid index", i);
+        return false;
+    }
+    image_cfg_t *im = &s_cfg.images[i];
+    if (im->obj != NULL) {
+        lv_obj_del(im->obj);
+        im->obj = NULL;
+    }
+    img_buf_release(&im->buf);
+    if (!cmd->overlay) {
+        composition_clear();
+    }
+
+    char path[SYS_PATH_MAX + 8];
+    image_resolve_path(im, path, sizeof(path));
+    if (!espimg_load(path, &im->buf)) {
+        ESP_LOGE(TAG, "image[%d] '%s' runtime load failed", i, im->name);
+        return false;
+    }
+    int w = cmd->w > 0 ? cmd->w : im->w;
+    int h = cmd->h > 0 ? cmd->h : im->h;
+    if (!img_prepare(&im->buf, w, h, cmd->mirror_x, cmd->mirror_y)) {
+        img_buf_release(&im->buf);
+        return false;
+    }
+    int bpp = img_buf_bpp(&im->buf);
+    im->dsc.header.cf = bpp == 3 ? LV_IMG_CF_TRUE_COLOR_ALPHA
+                                 : LV_IMG_CF_TRUE_COLOR;
+    im->dsc.header.always_zero = 0;
+    im->dsc.header.reserved = 0;
+    im->dsc.header.w = im->buf.w;
+    im->dsc.header.h = im->buf.h;
+    im->dsc.data_size = (uint32_t)im->buf.w * im->buf.h * (uint32_t)bpp;
+    im->dsc.data = im->buf.data;
+    im->obj = lv_img_create(lv_scr_act());
+    lv_img_set_src(im->obj, &im->dsc);
+    int px = cmd->x != INT_MIN ? cmd->x :
+             (im->x != INT_MIN ? im->x : (LCD_H_RES - (int)im->buf.w) / 2);
+    int py = cmd->y != INT_MIN ? cmd->y :
+             (im->y != INT_MIN ? im->y : (LCD_V_RES - (int)im->buf.h) / 2);
+    lv_obj_set_pos(im->obj, px, py);
+    lv_obj_move_foreground(im->obj);
+    lv_obj_invalidate(im->obj);
+    ESP_LOGI(TAG, "show img[%d] '%s' pos=(%d,%d) %ux%u mirror=%s%s%s",
+             i, im->name, px, py, im->buf.w, im->buf.h,
+             cmd->mirror_x ? (cmd->mirror_y ? "xy" : "x") :
+             (cmd->mirror_y ? "y" : "none"),
+             cmd->overlay ? " overlay" : " replace",
+             cmd->w > 0 || cmd->h > 0 ? " scaled" : "");
+    return true;
+}
+
 /* 创建单个 [ui:X]（描述文件或旧 lab 标签）；pl:ui 也用它重建 */
 static bool ui_build_one(int i)
 {
@@ -2810,7 +3523,7 @@ static bool ui_build_one(int i)
     }
     if (u->dir[0] != '\0') {
         bool ok = ui_parse_desc_file(i);
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         return ok;
     }
 
@@ -3146,6 +3859,72 @@ static void anim_defaults(anim_cfg_t *a)
     a->y = INT_MIN;
 }
 
+static void anim_timing_free(anim_cfg_t *a)
+{
+    free(a->frame_ms);
+    a->frame_ms = NULL;
+    a->frame_ms_count = 0;
+    a->frame_ms_total = 0;
+}
+
+static void sys_config_free_timelines(sys_cfg_t *cfg)
+{
+    for (int i = 0; i < SYS_MAX_ANIMS; i++) {
+        anim_timing_free(&cfg->anims[i]);
+        cfg->anims[i].frame_ms_invalid = false;
+    }
+}
+
+/* frame_ms=<原时长>[,<原时长>]...，也支持 30x3 这样的连续相同值压缩。 */
+static bool anim_timing_append(anim_cfg_t *a, const char *text)
+{
+    if (a->frame_ms_invalid) return false;
+    const char *p = text;
+    for (;;) {
+        while (isspace((unsigned char)*p)) p++;
+        if (!isdigit((unsigned char)*p)) break;
+        errno = 0;
+        char *end = NULL;
+        long duration = strtol(p, &end, 10);
+        if (errno != 0 || end == p || duration < (long)ANIM_TIMELINE_MIN_MS ||
+            duration > (long)ANIM_TIMELINE_MAX_MS) {
+            break;
+        }
+        p = end;
+        while (isspace((unsigned char)*p)) p++;
+        long repeat = 1;
+        if (*p == 'x' || *p == 'X') {
+            p++;
+            while (isspace((unsigned char)*p)) p++;
+            if (!isdigit((unsigned char)*p)) break;
+            errno = 0;
+            repeat = strtol(p, &end, 10);
+            if (errno != 0 || end == p || repeat < 1 ||
+                repeat > ANIM_TIMELINE_MAX_FRAMES) {
+                break;
+            }
+            p = end;
+        }
+        while (isspace((unsigned char)*p)) p++;
+        if (a->frame_ms_count + repeat > ANIM_TIMELINE_MAX_FRAMES) break;
+        uint16_t *grown = realloc(a->frame_ms,
+                                  (size_t)(a->frame_ms_count + repeat) * sizeof(uint16_t));
+        if (grown == NULL) break;
+        a->frame_ms = grown;
+        for (long i = 0; i < repeat; i++) {
+            a->frame_ms[a->frame_ms_count++] = (uint16_t)duration;
+        }
+        if (*p == '\0') return true;
+        if (*p != ',') break;
+        p++;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == '\0') break;
+    }
+    anim_timing_free(a);
+    a->frame_ms_invalid = true;
+    return false;
+}
+
 static void image_defaults(image_cfg_t *im, const char *name)
 {
     memset(im, 0, sizeof(*im));
@@ -3187,6 +3966,8 @@ static bool sys_config_load(void)
         return false;
     }
 
+    /* frame_ms 使用堆内存；重读配置前先归还上一份时间轴。 */
+    sys_config_free_timelines(&s_cfg);
     memset(&s_cfg, 0, sizeof(s_cfg));
 
     touch_threshold_t thresholds[EVT_BTN_COUNT];
@@ -3230,6 +4011,8 @@ static bool sys_config_load(void)
             } else if (ascii_ieq_n(sec, "anim:", 5)) {
                 long idx = parse_int_or(sec + 5, -1);
                 if (idx >= 0 && idx < SYS_MAX_ANIMS) {
+                    anim_timing_free(&s_cfg.anims[idx]);
+                    s_cfg.anims[idx].frame_ms_invalid = false;
                     anim_defaults(&s_cfg.anims[idx]);
                     anim_idx = (int)idx;
                     section = SEC_ANIM;
@@ -3322,6 +4105,8 @@ static bool sys_config_load(void)
                 a->h = parse_int_or(val, a->h);
             } else if (ascii_ieq(key, "t") || ascii_ieq(key, "interval")) {
                 a->interval_ms = parse_int_or(val, a->interval_ms);
+            } else if (ascii_ieq(key, "frame_ms")) {
+                anim_timing_append(a, val);
             }
         } else if (section == SEC_IMG && img_idx >= 0) {
             image_cfg_t *im = &s_cfg.images[img_idx];
@@ -3390,6 +4175,7 @@ static bool sys_config_load(void)
     fclose(fp);
     if (!read_ok || !has_section) {
         ESP_LOGE(TAG, "config unreadable or missing a recognized section");
+        sys_config_free_timelines(&s_cfg);
         return false;
     }
 
@@ -3403,6 +4189,7 @@ static bool sys_config_load(void)
         if (a->dir[0] == '\0' || a->frames <= 0 || a->frames > 999) {
             ESP_LOGW(TAG, "anim[%d] invalid (dir/frames)", i);
             a->valid = false;
+            anim_timing_free(a);
             continue;
         }
         if (a->interval_ms < 5) {
@@ -3410,6 +4197,22 @@ static bool sys_config_load(void)
         }
         if (a->interval_ms > 60000) {
             a->interval_ms = 60000;
+        }
+        if (a->frame_ms_invalid) {
+            ESP_LOGW(TAG, "anim[%d]: invalid frame_ms ignored; using t=%d",
+                     i, a->interval_ms);
+            a->frame_ms_invalid = false;
+        }
+        if (a->frame_ms != NULL) {
+            uint32_t total = anim_timeline_total_ms(a->frame_ms, a->frame_ms_count,
+                                                    a->frames, a->interval_ms);
+            if (a->frame_ms_count != a->frames || total == 0) {
+                ESP_LOGW(TAG, "anim[%d]: frame_ms has %d values for %d frames; using t=%d",
+                         i, a->frame_ms_count, a->frames, a->interval_ms);
+                anim_timing_free(a);
+            } else {
+                a->frame_ms_total = total;
+            }
         }
         if (a->name[0] == '\0') {
             size_t n = strnlen(a->prefix, sizeof(a->name) - 1);
@@ -3567,6 +4370,7 @@ static void anim_stream_index_clear(void)
 
 static void anim_stream_reset(void)
 {
+    anim_packed_decode_wait();
     if (s_anim_job.streaming || s_anim_job.raw_first) {
         anim_job_abort(false);
     }
@@ -3578,6 +4382,7 @@ static void anim_stream_reset(void)
             ? s_anim_cache_bytes - reserved : 0;
     }
     memset(&s_stream, 0, sizeof(s_stream));
+    s_stream.ready = -1;
 }
 
 static void anim_stop_playing(bool hide)
@@ -3605,6 +4410,17 @@ static void anim_cache_release(int idx)
 
     anim_frames_drop(c->base, c->count);
     c->base = NULL;
+    if (c->packed_alpha != NULL) {
+        for (int i = 0; i < c->count; i++) free(c->packed_alpha[i]);
+    }
+    free(c->packed_alpha);
+    free(c->packed_alpha_size);
+    free(c->packed_rgb);
+    c->packed_alpha = NULL;
+    c->packed_alpha_size = NULL;
+    c->packed_rgb = NULL;
+    c->packed = false;
+    c->packed_w = c->packed_h = 0;
     for (int m = 1; m < MIRROR_MODE_COUNT; m++) {
         anim_frames_drop(c->mirror[m], c->mirror_count[m]);
         c->mirror[m] = NULL;
@@ -3633,6 +4449,7 @@ static void anim_cache_release_all(void)
     for (int i = 0; i < SYS_MAX_ANIMS; i++) {
         anim_cache_release(i);
     }
+    memset(s_anim_no_pack, 0, sizeof(s_anim_no_pack));
 }
 
 /* 最久未使用、且不是常驻/当前播放的缓存；没有则 -1 */
@@ -3668,6 +4485,266 @@ static bool anim_cache_make_room(size_t need, int exclude)
         anim_cache_release(victim);
     }
     return true;
+}
+
+/*
+ * 长动画的紧凑全帧缓存：RGB565 原样拼接，透明通道按行优先的像素序列做
+ * PackBits。控制字节 0..127 表示随后 count+1 个字面量，129..255 表示
+ * 随后一个字节重复 257-control 次（2..128）。这样大多数完全不透明帧
+ * 只占很小空间，半透明边缘仍精确保留；解码回交错 RGBA 后交给 LVGL。
+ */
+static bool anim_packed_encode_alpha(const uint8_t *rgba, size_t pixels,
+                                     uint8_t *out, size_t *out_size)
+{
+    size_t src = 0, dst = 0;
+    while (src < pixels) {
+        size_t run = 1;
+        uint8_t a = rgba[src * 3 + 2];
+        while (src + run < pixels && run < 128 &&
+               rgba[(src + run) * 3 + 2] == a) {
+            run++;
+        }
+        if (run >= 3) {
+            out[dst++] = (uint8_t)(257 - run);
+            out[dst++] = a;
+            src += run;
+            continue;
+        }
+        size_t start = src, count = 0;
+        while (src < pixels && count < 128) {
+            run = 1;
+            a = rgba[src * 3 + 2];
+            while (src + run < pixels && run < 3 &&
+                   rgba[(src + run) * 3 + 2] == a) {
+                run++;
+            }
+            if (run >= 3) break;
+            src++;
+            count++;
+        }
+        out[dst++] = (uint8_t)(count - 1);
+        for (size_t i = 0; i < count; i++) {
+            out[dst++] = rgba[(start + i) * 3 + 2];
+        }
+    }
+    *out_size = dst;
+    return true;
+}
+
+/* 为一个原本放不进半预算的 3B/px 动画保留紧凑全帧空间。返回 false 则回退旧策略。 */
+static bool anim_packed_reserve(anim_load_job_t *j)
+{
+    anim_cache_t *c = &s_anim_cache[j->idx];
+    if (j->no_pack || j->bpp != 3 || j->count <= 1 ||
+        j->scale_w <= 0 || j->scale_h <= 0) {
+        return false;
+    }
+    size_t pixels = (size_t)j->scale_w * j->scale_h;
+    size_t rgb_bytes = pixels * 2u * (size_t)j->count;
+    size_t table_bytes = (size_t)j->count * (sizeof(uint8_t *) + sizeof(uint32_t));
+    if (!anim_cache_make_room(rgb_bytes + table_bytes, j->idx)) {
+        return false;
+    }
+    uint8_t *rgb = heap_caps_malloc(rgb_bytes, IMAGE_MEMORY_CAPS);
+    if (rgb == NULL) rgb = malloc(rgb_bytes);
+    uint8_t **alpha = calloc((size_t)j->count, sizeof(*alpha));
+    uint32_t *sizes = calloc((size_t)j->count, sizeof(*sizes));
+    if (rgb == NULL || alpha == NULL || sizes == NULL) {
+        free(rgb);
+        free(alpha);
+        free(sizes);
+        return false;
+    }
+    c->packed = true;
+    c->packed_w = (uint16_t)j->scale_w;
+    c->packed_h = (uint16_t)j->scale_h;
+    c->packed_rgb = rgb;
+    c->packed_alpha = alpha;
+    c->packed_alpha_size = sizes;
+    c->bytes += rgb_bytes + table_bytes;
+    s_anim_cache_bytes += rgb_bytes + table_bytes;
+    j->packed = true;
+    return true;
+}
+
+/* 把刚完成 CRC/缩放的 RGBA 帧压进全帧缓存，并释放临时原始帧。 */
+static bool anim_packed_store(anim_load_job_t *j, img_buf_t *b)
+{
+    anim_cache_t *c = &s_anim_cache[j->idx];
+    if (!j->packed || b->data == NULL || b->w != c->packed_w ||
+        b->h != c->packed_h || j->frame < 0 || j->frame >= c->count) {
+        return false;
+    }
+    size_t pixels = (size_t)b->w * b->h;
+    size_t worst = pixels + (pixels + 127u) / 128u + 16u;
+    uint8_t *scratch = heap_caps_malloc(worst, IMAGE_MEMORY_CAPS);
+    if (scratch == NULL) scratch = malloc(worst);
+    if (scratch == NULL) return false;
+    size_t used = 0;
+    anim_packed_encode_alpha(b->data, pixels, scratch, &used);
+    uint8_t *alpha = heap_caps_malloc(used, IMAGE_MEMORY_CAPS);
+    if (alpha == NULL) alpha = malloc(used);
+    if (alpha == NULL) {
+        free(scratch);
+        return false;
+    }
+    memcpy(alpha, scratch, used);
+    free(scratch);
+    uint8_t *rgb = c->packed_rgb + (size_t)j->frame * pixels * 2u;
+    const uint8_t *src = b->data;
+    for (size_t i = 0; i < pixels; i++) {
+        rgb[i * 2] = src[i * 3];
+        rgb[i * 2 + 1] = src[i * 3 + 1];
+    }
+    c->packed_alpha[j->frame] = alpha;
+    c->packed_alpha_size[j->frame] = (uint32_t)used;
+    c->bytes += used;
+    s_anim_cache_bytes += used;
+    img_buf_release(b);
+    return true;
+}
+
+/* 解一帧紧凑缓存到调用方的 3B/px 目标；镜像直接写入最终位置，避免二次读写 PSRAM。 */
+static bool anim_packed_decode(const anim_cache_t *c, int frame, img_buf_t *dst,
+                               int mode)
+{
+    if (c == NULL || !c->packed || frame < 0 || frame >= c->count ||
+        dst == NULL || dst->data == NULL) {
+        return false;
+    }
+    size_t pixels = (size_t)c->packed_w * c->packed_h;
+    size_t bytes = pixels * 3u;
+    if (dst->cap < bytes || dst->w != c->packed_w || dst->h != c->packed_h) {
+        return false;
+    }
+    const uint8_t *alpha = c->packed_alpha[frame];
+    size_t alpha_size = c->packed_alpha_size[frame];
+    const uint8_t *rgb = c->packed_rgb + (size_t)frame * pixels * 2u;
+    const int w = c->packed_w, h = c->packed_h;
+    const bool flip_x = (mode & 1) != 0;
+    const bool flip_y = (mode & 2) != 0;
+    const int step = flip_x ? -3 : 3;
+    int x = 0, y = 0;
+    uint8_t *out = dst->data;
+    uint8_t *row = out + (flip_y ? (size_t)(h - 1) * w * 3u : 0);
+    uint8_t *write = row + (flip_x ? (size_t)(w - 1) * 3u : 0);
+    if (alpha == NULL || alpha_size == 0) return false;
+    size_t ai = 0, p = 0;
+    while (ai < alpha_size) {
+        uint8_t ctrl = alpha[ai++];
+        if (ctrl < 128) {
+            size_t count = (size_t)ctrl + 1;
+            if (ai + count > alpha_size || p + count > pixels) return false;
+            size_t left = count;
+            while (left > 0) {
+                int chunk = w - x;
+                if ((size_t)chunk > left) chunk = (int)left;
+                const uint8_t *src = rgb + p * 2u;
+                uint8_t *dp = write;
+                for (int i = 0; i < chunk; i++, p++, src += 2) {
+                    dp[0] = src[0];
+                    dp[1] = src[1];
+                    dp[2] = alpha[ai++];
+                    if (i + 1 < chunk) dp += step;
+                }
+                left -= (size_t)chunk;
+                x += chunk;
+                if (x == w) {
+                    x = 0;
+                    if (++y < h) {
+                        row += flip_y ? -(int)(w * 3u) : (int)(w * 3u);
+                        write = row + (flip_x ? (size_t)(w - 1) * 3u : 0);
+                    }
+                } else {
+                    write = row + (size_t)(flip_x ? w - 1 - x : x) * 3u;
+                }
+            }
+        } else if (ctrl > 128) {
+            if (ai >= alpha_size) return false;
+            size_t count = (size_t)(257 - ctrl);
+            uint8_t a = alpha[ai++];
+            if (p + count > pixels) return false;
+            size_t left = count;
+            while (left > 0) {
+                int chunk = w - x;
+                if ((size_t)chunk > left) chunk = (int)left;
+                const uint8_t *src = rgb + p * 2u;
+                uint8_t *dp = write;
+                for (int i = 0; i < chunk; i++, p++, src += 2) {
+                    dp[0] = src[0];
+                    dp[1] = src[1];
+                    dp[2] = a;
+                    if (i + 1 < chunk) dp += step;
+                }
+                left -= (size_t)chunk;
+                x += chunk;
+                if (x == w) {
+                    x = 0;
+                    if (++y < h) {
+                        row += flip_y ? -(int)(w * 3u) : (int)(w * 3u);
+                        write = row + (flip_x ? (size_t)(w - 1) * 3u : 0);
+                    }
+                } else {
+                    write = row + (size_t)(flip_x ? w - 1 - x : x) * 3u;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    if (p != pixels) {
+        return false;
+    }
+    return true;
+}
+
+/* 停止播放、切换模式或回收缓存前先收回解码任务，避免释放仍在写入的缓冲。 */
+static void anim_packed_decode_wait(void)
+{
+    while (__atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) == 1) {
+        vTaskDelay(1);
+    }
+    __atomic_store_n(&s_pdecode_state, 0, __ATOMIC_RELEASE);
+}
+
+static bool anim_packed_decode_submit(const anim_cache_t *c, int frame,
+                                      img_buf_t *dst, int mode, uint64_t cycle)
+{
+    if (s_pdecode_task == NULL ||
+        __atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) != 0) {
+        return false;
+    }
+    s_pdecode_req = (anim_pdecode_req_t){
+        .cache = c, .dst = dst, .frame = frame, .mode = mode, .cycle = cycle,
+    };
+    __atomic_store_n(&s_pdecode_state, 1, __ATOMIC_RELEASE);
+    xTaskNotifyGive(s_pdecode_task);
+    return true;
+}
+
+/* 返回 1=解码成功，0=尚未完成或当前无任务，-1=失败；完成结果只读取一次。 */
+static int anim_packed_decode_poll(void)
+{
+    int state = __atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE);
+    if (state == 2 || state == 3) {
+        __atomic_store_n(&s_pdecode_state, 0, __ATOMIC_RELEASE);
+        return state == 2 ? 1 : -1;
+    }
+    return 0;
+}
+
+static void anim_packed_decode_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (__atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) != 1) {
+            continue;
+        }
+        anim_pdecode_req_t req = s_pdecode_req;
+        bool ok = anim_packed_decode(req.cache, req.frame, req.dst, req.mode);
+        __atomic_store_n(&s_pdecode_state, ok ? 2 : 3, __ATOMIC_RELEASE);
+    }
 }
 
 static bool anim_cache_matches(const anim_cache_t *c, const anim_cfg_t *a)
@@ -3707,7 +4784,7 @@ static bool anim_cache_build_mirror(anim_cache_t *c, int mode)
     if (c->mirror_valid[mode] && c->mirror_count[mode] == c->count) {
         return true;
     }
-    if (c->base == NULL || c->count <= 0) {
+    if (c->packed || c->base == NULL || c->count <= 0) {
         return false;
     }
 
@@ -3794,7 +4871,11 @@ static void anim_raw_close(anim_load_job_t *j)
     j->raw = false;
 }
 
-/* f_readdir() 返回后窗口里还保留着刚返回的短目录项；按 8.3 名和大小定位它。 */
+/*
+ * f_readdir() 返回后，窗口通常还保留着刚返回的短目录项。目录跨簇时
+ * dir_next() 会读取 FAT 覆盖窗口，这时由调用方用 f_open() 从文件对象
+ * 取得起始簇，避免每帧因查找不到目录项而退回逐帧扫描整个目录。
+ */
 static bool anim_dir_read_entry(const FATFS *fs, const FILINFO *info,
                                 uint32_t *cluster, uint32_t *size)
 {
@@ -3869,12 +4950,14 @@ static bool anim_stream_index_ensure(int idx)
     uint32_t *sizes = calloc((size_t)a->frames, sizeof(*sizes));
     FF_DIR *dir = calloc(1, sizeof(*dir));
     FILINFO *info = calloc(1, sizeof(*info));
+    FIL *entry = calloc(1, sizeof(*entry));
     if (first == NULL || sizes == NULL || dir == NULL || info == NULL ||
-        f_opendir(dir, dir_path) != FR_OK) {
+        entry == NULL || f_opendir(dir, dir_path) != FR_OK) {
         free(first);
         free(sizes);
         free(dir);
         free(info);
+        free(entry);
         return false;
     }
     FATFS *fs = dir->obj.fs;
@@ -3906,7 +4989,16 @@ static bool anim_stream_index_ensure(int idx)
         }
         uint32_t cluster, size;
         if (!anim_dir_read_entry(fs, info, &cluster, &size)) {
-            continue;
+            char file_path[sizeof(dir_path) + FF_LFN_BUF + 2];
+            int file_len = snprintf(file_path, sizeof(file_path), "%s/%s",
+                                    dir_path, info->fname);
+            if (file_len <= 0 || file_len >= (int)sizeof(file_path) ||
+                f_open(entry, file_path, FA_READ) != FR_OK) {
+                continue;
+            }
+            cluster = entry->obj.sclust;
+            size = (uint32_t)info->fsize;
+            f_close(entry);
         }
         if (cluster < 2 || size <= IMG_HEADER_SIZE ||
             size > IMG_MAX_DATA_SIZE + IMG_HEADER_SIZE) {
@@ -3919,6 +5011,7 @@ static bool anim_stream_index_ensure(int idx)
     f_closedir(dir);
     free(dir);
     free(info);
+    free(entry);
     if (fs == NULL || fs->fs_type != FS_FAT32 || found != a->frames) {
         ESP_LOGW(TAG, "stream index [%d]: found %d/%d frame file(s)",
                  idx, found, a->frames);
@@ -4128,7 +5221,8 @@ static void anim_job_abort(bool failed)
     bool streaming = j->streaming;
     memset(j, 0, sizeof(*j));
     if (streaming) {
-        s_stream.ready = 0;
+        s_stream.ready = -1;
+        s_stream.ready_cycle = 0;
         if (failed) {
             ESP_LOGE(TAG, "anim [%d] stream frame %d failed, holding last frame",
                      idx, frame);
@@ -4152,10 +5246,12 @@ static void anim_job_finish_frame(void)
     anim_cache_t *c = &s_anim_cache[j->idx];
     img_buf_t *b = j->dst;
 
-    b->keyed = false;
     if (j->streaming) {
+        b->keyed = false;
         img_mirror_in_place(b, s_stream.mode & 1, s_stream.mode & 2);
         s_stream.ready = j->frame;
+        s_stream.ready_cycle = j->playback_cycle;
+        s_stream.ready_slot = j->dst == &s_stream.buf[2] ? 2 : 1;
         anim_raw_close(j);
         memset(j, 0, sizeof(*j));
         return;
@@ -4164,10 +5260,22 @@ static void anim_job_finish_frame(void)
         anim_raw_close(j);
         j->raw_first = false;
     }
-    size_t bytes = (size_t)b->w * b->h * (size_t)img_buf_bpp(b);
-    j->added += bytes;
-    c->bytes += bytes;
-    s_anim_cache_bytes += bytes;
+    if (j->packed) {
+        if (!anim_packed_store(j, b)) {
+            ESP_LOGW(TAG, "anim [%d]: compact cache allocation failed at frame %d; retry streaming",
+                     j->idx, j->frame);
+            s_anim_no_pack[j->idx] = true;
+            anim_job_abort(true);
+            return;
+        }
+        j->added = c->bytes;
+    } else {
+        b->keyed = false;
+        size_t bytes = (size_t)b->w * b->h * (size_t)img_buf_bpp(b);
+        j->added += bytes;
+        c->bytes += bytes;
+        s_anim_cache_bytes += bytes;
+    }
 
     j->frame++;
     if (j->frame < j->count) {
@@ -4196,13 +5304,16 @@ static void anim_job_finish_frame(void)
              (unsigned)(j->lcd_us / 1000),
              (unsigned)j->bytes_read);
     ESP_LOGI(TAG, "anim [%d] %s cached: %d frame(s) %ux%u, base %u KB (total %u KB)",
-             j->idx, a->name, j->count, c->base[0].w, c->base[0].h,
-             (unsigned)(j->added / 1024), (unsigned)(s_anim_cache_bytes / 1024));
+             j->idx, a->name, j->count,
+             c->packed ? c->packed_w : c->base[0].w,
+             c->packed ? c->packed_h : c->base[0].h,
+             (unsigned)(c->bytes / 1024), (unsigned)(s_anim_cache_bytes / 1024));
 
     j->phase = ANIM_JOB_MIRROR;
     /* Startup uses the base frames. Leave room for resident resources
        and build other mirror modes on demand. */
-    j->mirror_mode = (j->startup || c->count < a->frames) ? MIRROR_MODE_COUNT : 1;
+    j->mirror_mode = (j->startup || c->packed || c->count < a->frames)
+                         ? MIRROR_MODE_COUNT : 1;
     j->mirror_frame = 0;
     j->mirror_added = 0;
 }
@@ -4314,7 +5425,7 @@ static bool anim_job_step(void)
     case ANIM_JOB_OPEN: {
         anim_frame_path(a, j->frame, j->path, sizeof(j->path));
         if (!j->streaming) j->dst = &c->base[j->frame];
-        if ((j->streaming || j->raw_first) && anim_raw_map(j)) {
+        if ((j->streaming || j->packed || j->raw_first) && anim_raw_map(j)) {
             j->fd = -1;
             ssize_t n = anim_raw_read(j, 0, j->hdr, sizeof(j->hdr));
             if (n != (ssize_t)sizeof(j->hdr)) {
@@ -4413,15 +5524,22 @@ static bool anim_job_step(void)
             }
         } else if (!j->room_reserved) {
             // Leave half the shared budget available for other actions.
-            if (j->count > 1 && (frame * j->count > SYS_ANIM_CACHE_MAX / 2 ||
-                !anim_cache_make_room(frame * j->count, j->idx))) {
+            if (j->count > 1 && frame * j->count > SYS_ANIM_CACHE_MAX / 2) {
+                if (anim_packed_reserve(j)) {
+                    j->room_reserved = true;
+                } else {
+                    c->count = j->count = 1;
+                }
+            } else if (j->count > 1 &&
+                       !anim_cache_make_room(frame * j->count, j->idx)) {
                 c->count = j->count = 1;
             }
-            if (!anim_cache_make_room(frame * j->count, j->idx)) {
+            if (!j->room_reserved &&
+                !anim_cache_make_room(frame * j->count, j->idx)) {
                 anim_job_abort(true);
                 return false;
             }
-            j->room_reserved = true;
+            if (!j->room_reserved) j->room_reserved = true;
         }
         j->phase = ANIM_JOB_ALLOC;
         return true;
@@ -4688,6 +5806,7 @@ static bool anim_job_begin(int idx)
     s_anim_job.idx = idx;
     s_anim_job.count = count;
     s_anim_job.raw_first = count == 1 && count < a->frames;
+    s_anim_job.no_pack = s_anim_no_pack[idx];
 
     ESP_LOGI(TAG, "loading anim [%d] %s: %d frame(s) from SD", idx, a->name,
              count);
@@ -4723,6 +5842,10 @@ static anim_cache_t *anim_cache_ensure(int idx)
         return c->valid ? c : NULL;
     }
     anim_job_finish_sync();
+    if (!c->valid && s_anim_no_pack[idx] && !s_anim_job.active &&
+        anim_job_begin(idx)) {
+        anim_job_finish_sync();
+    }
     return c->valid ? c : NULL;
 }
 
@@ -4752,6 +5875,31 @@ static void send_over(int index)
     event_on_back(index);
 }
 
+/* 紧凑缓存播放：两个 RGBA 解码缓冲与流式帧共用内存账本和防撕裂双缓冲。 */
+static bool anim_packed_prepare_decode(anim_cache_t *c, int idx)
+{
+    size_t bytes = (size_t)c->packed_w * c->packed_h * 3u;
+    for (int i = 1; i <= 2; i++) {
+        if (!anim_cache_make_room(bytes, idx)) {
+            return false;
+        }
+        img_buf_t *b = &s_stream.buf[i];
+        uint8_t *pixels = heap_caps_malloc(bytes, IMAGE_MEMORY_CAPS);
+        if (pixels == NULL) {
+            return false;
+        }
+        b->data = pixels;
+        b->cap = bytes;
+        b->w = c->packed_w;
+        b->h = c->packed_h;
+        b->bpp = 3;
+        b->keyed = false;
+        s_stream.reserved[i] = bytes;
+        s_anim_cache_bytes += bytes;
+    }
+    return true;
+}
+
 static void anim_start(const sys_cmd_t *cmd, bool startup)
 {
     int idx = cmd->index;
@@ -4761,6 +5909,19 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         return;
     }
     anim_cfg_t *a = &s_cfg.anims[idx];
+    bool captured_overlay = false;
+    if (cmd->overlay_set && cmd->overlay) {
+        /* 在任何缓存替换前拍下当前画面；新动画就绪后才冻结并显示。 */
+        captured_overlay = overlay_capture();
+    }
+    if (cmd->overlay_set && !cmd->overlay) {
+        /*
+         * 显式替换先隐藏旧层并停止旧播放。anim_stop_playing() 会释放流式/
+         * 紧凑缓存的乒乓缓冲，必须在下面为新动画准备缓冲之前完成，否则会把
+         * 刚解出的首帧一起释放，动画就停在第一帧。
+         */
+        composition_clear();
+    }
 
     /* 播放优先：放弃其它动画的后台预加载，避免内存/时间互相挤占 */
     if (s_anim_job.active && (s_anim_job.streaming || s_anim_job.idx != idx)) {
@@ -4800,8 +5961,29 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     int count = c->count;
     int total_frames = a->frames;
     const img_buf_t *active = c->base;
+    int initial_slot = 0;
 
-    if (mode != 0) {
+    if (c->packed) {
+        s_stream.mode = mode;
+        if (!anim_packed_prepare_decode(c, idx) ||
+            !anim_packed_decode(c, 0, &s_stream.buf[1], mode)) {
+            ESP_LOGE(TAG, "packed anim [%d]: decode buffer allocation failed", idx);
+            anim_stream_reset();
+            anim_stop_playing(true);
+            s_cur_anim = -1;
+            ui_refresh();
+            return;
+        }
+        s_stream.visible = 1;
+        s_stream.ready = -1;
+        s_stream.ready_cycle = 0;
+        s_stream.ready_slot = 0;
+        fill_frame_dsc_from(s_stream.buf, 1);
+        initial_slot = 1;
+        ESP_LOGI(TAG, "anim [%d] packed %d frames: RGB565 %u KB + alpha %u KB, decode ping-pong ready",
+                 idx, count, (unsigned)((size_t)c->packed_w * c->packed_h * 2u * (size_t)count / 1024),
+                 (unsigned)(c->bytes / 1024));
+    } else if (mode != 0) {
         bool had_variant = c->mirror_valid[mode] && c->mirror_count[mode] == count;
         if (!had_variant) {
             ESP_LOGI(TAG, "building mirror %s variant in memory (no SD read)",
@@ -4818,15 +6000,15 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         }
     }
 
-    for (int i = 0; i < count; i++) {
-        fill_frame_dsc_from(active, i);
+    if (!c->packed) {
+        for (int i = 0; i < count; i++) {
+            fill_frame_dsc_from(active, i);
+        }
     }
-
     s_anim_frame_count = total_frames;
     s_cur_anim = idx;
     s_cur_frame = 0;
     s_anim_active = true;
-    s_anim_interval_ms = a->interval_ms;
     s_play_times = cmd->times;
     s_play_cycles = 0;
     s_play_stop_frame = cmd->stop_frame;
@@ -4851,8 +6033,8 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
 
     int x = cmd->x != INT_MIN ? cmd->x : a->x;
     int y = cmd->y != INT_MIN ? cmd->y : a->y;
-    int fw = active[0].w;
-    int fh = active[0].h;
+    int fw = c->packed ? c->packed_w : active[0].w;
+    int fh = c->packed ? c->packed_h : active[0].h;
     if (x == INT_MIN) {
         x = (LCD_H_RES - fw) / 2;
     }
@@ -4860,7 +6042,25 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
         y = (LCD_V_RES - fh) / 2;
     }
 
-    lv_img_set_src(s_anim_img, &s_frame_dsc[0]);
+    if (cmd->overlay_set) {
+        if (cmd->overlay && captured_overlay) {
+            overlay_activate();
+            /* 旧画面已在底图里；隐藏旧控件，让新动画完整盖在上面。
+             * 实时时钟等信号仍继续更新隐藏控件，后续 su ov 可再次显示。 */
+            for (int i = 0; i < SYS_MAX_UIS; i++) {
+                if (s_cfg.uis[i].obj != NULL) {
+                    lv_obj_add_flag(s_cfg.uis[i].obj, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+            for (int i = 0; i < SYS_MAX_IMAGES; i++) {
+                if (s_cfg.images[i].obj != NULL) {
+                    lv_obj_add_flag(s_cfg.images[i].obj, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+        }
+    }
+
+    lv_img_set_src(s_anim_img, &s_frame_dsc[initial_slot]);
     s_stream.mode = mode;
     if (count < a->frames) {
         ESP_LOGI(TAG, "anim [%d] streaming %d frames (%d cached, %s)",
@@ -4876,16 +6076,100 @@ static void anim_start(const sys_cmd_t *cmd, bool startup)
     } else {
         ui_refresh();
     }
-    s_next_tick = xTaskGetTickCount() + pdMS_TO_TICKS(a->interval_ms);
+    s_anim_started_us = esp_timer_get_time();
 
     ESP_LOGI(TAG, "play [%d] %s at (%d,%d): %d ms/frame, times=%d, stop=%d, clean=%d, "
-             "back=%d, cache=%s%s mirror=%s",
+             "back=%d, cache=%s%s mirror=%s mode=%s",
              idx, a->name, x, y, a->interval_ms,
              cmd->times, s_play_stop_frame, s_play_clean_frame,
              cmd->report_back,
              was_cached ? "reused" : "loaded",
              c->pinned ? ",pinned" : "",
-             mode == 0 ? "none" : (mode == 3 ? "xy" : (mode == 1 ? "x" : "y")));
+             mode == 0 ? "none" : (mode == 3 ? "xy" : (mode == 1 ? "x" : "y")),
+             !cmd->overlay_set ? "legacy" : cmd->overlay ? (captured_overlay ? "overlay" : "overlay-fallback") : "replace");
+}
+
+static void anim_finish_at_target(int frame)
+{
+    s_cur_frame = frame;
+    s_anim_active = false;
+    if (s_play_clean_frame >= 0) {
+        lv_obj_add_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
+        ESP_LOGI(TAG, "anim [%d] cleared at frame %d", s_cur_anim, frame);
+    } else {
+        ESP_LOGI(TAG, "anim [%d] paused at frame %d", s_cur_anim, frame);
+    }
+    ui_refresh();
+}
+
+/*
+ * 时间轴是唯一时钟：每轮按 frame_ms 的累计时长定位目标帧，渲染快慢只决定
+ * 哪些帧被呈现，不改变下一轮/下一帧的原素材时刻。异步预取仍一次一帧，
+ * 但附带其所属轮次；早到的帧等时刻，迟到但仍是当前轮的帧用来追赶，
+ * 更旧轮次的帧丢弃，缺口直接跳到当前目标，绝不把迟到时间滚入下一帧。
+ */
+/* Start preparing the next frame before the blocking display refresh. */
+static void anim_prefetch_frame(anim_cache_t *cache, int desired,
+                                uint64_t desired_cycle, bool stop_due,
+                                bool packed, bool streaming)
+{
+    int want = -1;
+    uint64_t want_cycle = desired_cycle;
+    if (stop_due) {
+        want = desired;
+    } else if (s_cur_frame != desired) {
+        /* 迟到帧已作为追赶展示；紧接着预取当前真正到期的目标。 */
+        want = desired;
+        want_cycle = desired_cycle;
+    } else if (desired + 1 < s_anim_frame_count) {
+        want = desired + 1;
+        want_cycle = desired_cycle;
+    } else {
+        want = 0;
+        want_cycle = desired_cycle + 1;
+    }
+    /* streaming 的下一轮回环首帧常驻 base[0]，不需读取。 */
+    if (streaming && want == 0) {
+        want = -1;
+    }
+    if (want < 0 || s_stream.ready >= 0) {
+        return;
+    }
+    if (streaming && s_anim_job.active && !s_anim_job.streaming) {
+        ESP_LOGI(TAG, "stream [%d]: cancel preload [%d] for frame %d",
+                 s_cur_anim, s_anim_job.idx, want);
+        anim_job_abort(false);
+    }
+    if (streaming && s_anim_job.active) {
+        return;
+    }
+    int slot = s_stream.visible == 1 ? 2 : 1;
+    if (packed) {
+        if (__atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) == 0) {
+            if (!anim_packed_decode_submit(cache, want, &s_stream.buf[slot],
+                                           s_stream.mode, want_cycle) &&
+                !anim_packed_decode(cache, want, &s_stream.buf[slot],
+                                    s_stream.mode)) {
+                ESP_LOGE(TAG, "packed anim [%d]: decode frame %d failed",
+                         s_cur_anim, want);
+                s_anim_active = false;
+                return;
+            }
+            if (__atomic_load_n(&s_pdecode_state, __ATOMIC_ACQUIRE) == 0) {
+                s_stream.ready = want;
+                s_stream.ready_cycle = want_cycle;
+                s_stream.ready_slot = slot;
+            }
+        }
+    } else {
+        s_anim_job = (anim_load_job_t){
+            .active = true, .streaming = true, .phase = ANIM_JOB_OPEN,
+            .idx = s_cur_anim, .frame = want, .count = s_anim_frame_count,
+            .fd = -1, .dst = &s_stream.buf[slot],
+            .playback_cycle = want_cycle,
+            .started_us = esp_timer_get_time(),
+        };
+    }
 }
 
 static void anim_tick(void)
@@ -4895,96 +6179,137 @@ static void anim_tick(void)
         s_anim_img == NULL) {
         return;
     }
-    int next = (s_cur_frame + 1) % s_anim_frame_count;
-    int slot = next;
-    bool streaming = s_anim_cache[s_cur_anim].count < s_anim_frame_count;
-    if (streaming && next != 0) {
-        slot = s_stream.visible == 1 ? 2 : 1;
-        if (s_stream.ready != next) {
-            if (s_anim_job.active && !s_anim_job.streaming) {
-                /*
-                 * A background preload and a streamed frame share the single
-                 * read job. Playback wins: cancel the preload instead of
-                 * stalling the streamed animation until the whole preload ends.
-                 */
-                ESP_LOGI(TAG, "stream [%d]: cancel preload [%d] for frame %d",
-                         s_cur_anim, s_anim_job.idx, next);
-                anim_job_abort(false);
-            }
-            if (!s_anim_job.active) {
-                s_anim_job = (anim_load_job_t){
-                    .active = true, .streaming = true, .phase = ANIM_JOB_OPEN,
-                    .idx = s_cur_anim, .frame = next, .count = s_anim_frame_count,
-                    .fd = -1, .dst = &s_stream.buf[slot],
-                    .started_us = esp_timer_get_time(),
-                };
-            }
-            return; // Pump in bounded slices; do not advance the clock or cycle count.
-        }
-    }
-    TickType_t now = xTaskGetTickCount();
-    if ((int32_t)(now - s_next_tick) < 0) {
+    anim_cache_t *cache = &s_anim_cache[s_cur_anim];
+    anim_cfg_t *a = &s_cfg.anims[s_cur_anim];
+    bool packed = cache->packed;
+    bool streaming = !packed && cache->count < s_anim_frame_count;
+    uint64_t elapsed_us = (uint64_t)(esp_timer_get_time() - (int64_t)s_anim_started_us);
+    anim_timeline_pos_t pos;
+    if (!anim_timeline_at(a->frame_ms, a->frame_ms_count, s_anim_frame_count,
+                          a->interval_ms, elapsed_us, &pos)) {
+        ESP_LOGE(TAG, "anim [%d]: invalid timeline", s_cur_anim);
+        s_anim_active = false;
         return;
     }
 
-    anim_cfg_t *a = &s_cfg.anims[s_cur_anim];
-    if (streaming) {
-        if (slot) fill_frame_dsc_from(s_stream.buf, slot);
-        s_stream.visible = slot;
-        s_stream.ready = 0;
-    }
-    if (!next) {
-        s_play_cycles++;
-        bool completed = (s_play_times > 0 &&
-                          s_play_cycles >= s_play_times &&
-                          !s_play_reported);
-        if (completed) {
-            s_play_reported = true;
-            if (s_play_back) {
-                send_over(s_cur_anim);
-            }
-            if (s_play_stop_frame >= 0 || s_play_clean_frame >= 0) {
-                ESP_LOGI(TAG, "anim [%d] finished %d cycle(s), next %s frame %d",
-                         s_cur_anim, s_play_times,
-                         s_play_clean_frame >= 0 ? "clean at" : "pause at",
-                         s_play_clean_frame >= 0 ? s_play_clean_frame
-                                                 : s_play_stop_frame);
-            } else {
-                ESP_LOGI(TAG, "anim [%d] finished %d cycle(s), continue",
-                         s_cur_anim, s_play_times);
-            }
-        }
-        next = 0;
-    }
-
-    /* times 播完后：下一轮走到指定帧时 pause（保留画面）或 clean（清除画面） */
-    if (s_play_reported) {
-        int target = s_play_clean_frame >= 0 ? s_play_clean_frame
-                                             : s_play_stop_frame;
-        if (target >= 0 && next == target) {
-            s_cur_frame = next;
-            lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
+    if (packed) {
+        int done = anim_packed_decode_poll();
+        if (done > 0) {
+            s_stream.ready = s_pdecode_req.frame;
+            s_stream.ready_cycle = s_pdecode_req.cycle;
+            s_stream.ready_slot = s_pdecode_req.dst == &s_stream.buf[2] ? 2 : 1;
+        } else if (done < 0) {
+            ESP_LOGE(TAG, "packed anim [%d]: decode frame %d failed",
+                     s_cur_anim, s_pdecode_req.frame);
             s_anim_active = false;
-            if (s_play_clean_frame >= 0) {
-                lv_obj_add_flag(s_anim_img, LV_OBJ_FLAG_HIDDEN);
-                ESP_LOGI(TAG, "anim [%d] cleared at frame %d", s_cur_anim, next);
-            } else {
-                ESP_LOGI(TAG, "anim [%d] paused at frame %d", s_cur_anim, next);
-            }
-            ui_refresh();
             return;
         }
     }
 
-    s_cur_frame = next;
-    lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
-    lv_timer_ready(_lv_disp_get_refr_timer(s_lv_disp));
-    ui_refresh();
+    if (s_play_times > 0 && !s_play_reported &&
+        pos.cycle >= (uint64_t)s_play_times) {
+        s_play_reported = true;
+        if (s_play_back) {
+            send_over(s_cur_anim);
+        }
+        if (s_play_stop_frame >= 0 || s_play_clean_frame >= 0) {
+            ESP_LOGI(TAG, "anim [%d] finished %d cycle(s), next %s frame %d",
+                     s_cur_anim, s_play_times,
+                     s_play_clean_frame >= 0 ? "clean at" : "pause at",
+                     s_play_clean_frame >= 0 ? s_play_clean_frame
+                                             : s_play_stop_frame);
+        } else {
+            ESP_LOGI(TAG, "anim [%d] finished %d cycle(s), continue",
+                     s_cur_anim, s_play_times);
+        }
+    }
+    s_play_cycles = pos.cycle > (uint64_t)INT_MAX ? INT_MAX : (int)pos.cycle;
 
-    s_next_tick += pdMS_TO_TICKS(a->interval_ms);
-    TickType_t now2 = xTaskGetTickCount();
-    if ((int32_t)(now2 - s_next_tick) > 0) {
-        s_next_tick = now2; // A late frame already consumed its budget.
+    int stop_target = s_play_clean_frame >= 0 ? s_play_clean_frame
+                                              : s_play_stop_frame;
+    bool stop_due = false;
+    if (s_play_reported && s_play_times > 0 && stop_target >= 0) {
+        uint64_t stop_at_us = (uint64_t)s_play_times *
+                              anim_timeline_total_ms(a->frame_ms, a->frame_ms_count,
+                                                     s_anim_frame_count, a->interval_ms) * 1000ULL;
+        for (int i = 0; i < stop_target; i++) {
+            stop_at_us += (uint64_t)anim_timeline_frame_ms(a->frame_ms, a->frame_ms_count,
+                                                           s_anim_frame_count, a->interval_ms, i) * 1000ULL;
+        }
+        stop_due = elapsed_us >= stop_at_us;
+    }
+
+    int desired = stop_due ? stop_target : pos.frame;
+    uint64_t desired_cycle = stop_due ? (uint64_t)s_play_times : pos.cycle;
+    if (stop_due && s_cur_frame == desired) {
+        anim_finish_at_target(desired);
+        return;
+    }
+    if (!stop_due && s_stream.ready >= 0 && s_stream.ready_cycle < pos.cycle) {
+        s_stream.ready = -1;
+        s_stream.ready_cycle = 0;
+        s_stream.ready_slot = 0;
+    }
+    if (stop_due && s_stream.ready >= 0 && s_stream.ready != desired) {
+        s_stream.ready = -1;
+        s_stream.ready_cycle = 0;
+        s_stream.ready_slot = 0;
+    }
+
+    if (desired != s_cur_frame) {
+        int shown = -1;
+        int slot = desired;
+        if (!packed && !streaming) {
+            shown = desired;
+        } else if (streaming && desired == 0) {
+            /* 流式播放的首帧常驻 base[0]，不占用乒乓槽。 */
+            s_stream.ready = -1;
+            s_stream.ready_cycle = 0;
+            s_stream.ready_slot = 0;
+            shown = 0;
+            slot = 0;
+        } else if (s_stream.ready >= 0 &&
+                   (stop_due || s_stream.ready_cycle == desired_cycle)) {
+            bool due = s_stream.ready == desired;
+            bool catch_up = !stop_due && s_stream.ready_cycle == desired_cycle &&
+                            s_stream.ready < desired;
+            if (due || catch_up) {
+                shown = s_stream.ready;
+                slot = s_stream.ready_slot;
+            }
+        }
+        if (shown >= 0) {
+            if (packed || (streaming && slot != 0)) {
+                fill_frame_dsc_from(s_stream.buf, slot);
+            }
+            lv_img_set_src(s_anim_img, &s_frame_dsc[slot]);
+            if (packed || streaming) {
+                s_stream.visible = slot;
+                s_stream.ready = -1;
+                s_stream.ready_cycle = 0;
+                s_stream.ready_slot = 0;
+            }
+            s_cur_frame = shown;
+            /*
+             * Start the next decode before refreshing: the lower-priority
+             * worker then overlaps SPI transfer instead of running after it.
+             * At a pause/clean boundary there is no following frame to fetch.
+             */
+            if (!(stop_due && shown == desired)) {
+                anim_prefetch_frame(cache, desired, desired_cycle, stop_due,
+                                    packed, streaming);
+            }
+            lv_timer_ready(_lv_disp_get_refr_timer(s_lv_disp));
+            ui_refresh();
+            if (stop_due && shown == desired) {
+                anim_finish_at_target(desired);
+                return;
+            }
+        }
+    }
+
+    if (packed || streaming) {
+        anim_prefetch_frame(cache, desired, desired_cycle, stop_due, packed, streaming);
     }
 }
 
@@ -5123,6 +6448,10 @@ static void cmd_preload(const sys_cmd_t *cmd)
         return;
     }
     case RES_CLASS_IMG: {
+        if (cmd->show) {
+            image_show_runtime(cmd);
+            break;
+        }
         if (n < 0 || n >= SYS_MAX_IMAGES || !s_cfg.images[n].valid) {
             ESP_LOGW(TAG, "pl:img,%d: invalid index", n);
             return;
@@ -5159,6 +6488,8 @@ static void cmd_preload(const sys_cmd_t *cmd)
 
 static void cmd_unload(const sys_cmd_t *cmd)
 {
+    /* 冻结底图只是屏幕副本，不属于任何可保留资源；卸载时一并隐藏。 */
+    overlay_hide();
     /* ul:n,<class>,<num>：反选卸载——保留指定资源，卸载其它所有非常驻资源 */
     if (cmd->res_inverse) {
         bool keep_anim = cmd->res_cls == RES_CLASS_ANIM;
@@ -5210,7 +6541,7 @@ static void cmd_unload(const sys_cmd_t *cmd)
             ui_delete_parts(u);
             released++;
         }
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         ESP_LOGI(TAG, "ul:n,%s,%d: released %d resource(s), kept %s,%d",
                  res_class_name(cmd->res_cls), keep, released,
                  res_class_name(cmd->res_cls), keep);
@@ -5263,7 +6594,7 @@ static void cmd_unload(const sys_cmd_t *cmd)
             }
             ui_delete_parts(u);
         }
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         /* ml 动态组件也属于“已加载资源”：ul:all 一并删除 */
         int ml_cleared = 0;
         for (int i = 0; i < SYS_ML_MAX; i++) {
@@ -5337,7 +6668,7 @@ static void cmd_unload(const sys_cmd_t *cmd)
             return;
         }
         ui_delete_parts(u);
-        rtc_registry_rebuild();
+        ui_signal_registry_rebuild();
         ESP_LOGI(TAG, "ul:ui,%d: released", n);
         break;
     }
@@ -5480,6 +6811,7 @@ static bool system_reload(void)
     s_cur_anim = -1;
     s_anim_frame_count = 0;
     anim_cache_release_all();
+    sys_config_free_timelines(&s_cfg);
     ui_delete_dynamic();
 
     if (!sys_config_load()) {
@@ -6151,6 +7483,13 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
         ui_refresh();
         break;
 
+    case SYS_CMD_CLEAR:
+        composition_clear_mask(cmd->clear_mask);
+        ui_refresh();
+        ESP_LOGI(TAG, "clr: mask=0x%02x (layers hidden; caches kept)",
+                 cmd->clear_mask);
+        break;
+
     case SYS_CMD_PLAY:
         anim_start(cmd, false);
         break;
@@ -6168,15 +7507,16 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
         break;
 
     case SYS_CMD_SHOW_UI:
-        ui_show_index(cmd->index, cmd->lv_set, cmd->lv);
+        ui_show_index(cmd->index, cmd->lv_set, cmd->lv, cmd->x, cmd->y,
+                      cmd->overlay, cmd->overlay_set);
         break;
 
     case SYS_CMD_EF:
         s_rtc_enabled = cmd->ef_on;
-        s_rtc_last_sec = -1;
+        s_signal_last_sec = -1;
         ESP_LOGI(TAG, "RTC clock %s", s_rtc_enabled ? "enabled" : "disabled");
         if (s_rtc_enabled) {
-            rtc_refresh_labels(true);
+            ui_signal_refresh(true);
         }
         break;
 
@@ -6203,14 +7543,14 @@ static void sys_cmd_apply(const sys_cmd_t *cmd)
             ESP_LOGE(TAG, "cn:rtc: settimeofday failed: %s", strerror(errno));
             break;
         }
-        s_rtc_last_sec = -1;
+        s_signal_last_sec = -1;
         ESP_LOGI(TAG, "RTC set: %04d-%02d-%02d %02d:%02d:%02d",
                  cmd->rtc[0], cmd->rtc[1], cmd->rtc[2],
                  cmd->rtc[3], cmd->rtc[4], cmd->rtc[5]);
         if (!s_rtc_enabled) {
             ESP_LOGW(TAG, "RTC not enabled yet (send ef:1,rtc)");
         } else {
-            rtc_refresh_labels(true);
+            ui_signal_refresh(true);
         }
         break;
     }
@@ -6242,7 +7582,7 @@ static void render_task(void *arg)
     system_reload();
 
     while (true) {
-        if (network_cast(display_pixels, s_lcd_fb)) {
+        if (network_cast(display_pixels)) {
             casting=true;
             render_alive=true;
             network_cast_wait(10);
@@ -6283,9 +7623,9 @@ static void render_task(void *arg)
             continue;
         }
 
-        /* RTC 时间文本（rtc=1 的 label）跨秒刷新 */
+        /* 时钟信号跨秒刷新，设备指标信号每秒采样。 */
         render_alive = true;
-        rtc_tick();
+        ui_signal_tick();
 
         if (!s_cfg.loaded) {
             TickType_t now = xTaskGetTickCount();
@@ -6564,16 +7904,19 @@ static int touch_input_init(void)
 static void print_help(void)
 {
     network_printf("\n----- sys commands -----\n");
-    network_printf("sa:<idx>[,x,y,m,times,stop,clean[,back]]\n");
+    network_printf("sa:<idx>[,x,y,m,times,stop,clean[,back[,ov]]]\n");
     network_printf("   m=x|y|xy mirror, times=0 infinite,\n");
     network_printf("   stop=N pause at frame N / clean=N clear at frame N after times,\n");
     network_printf("   back=b -> reply \"sa:<idx> over\" after times\n");
+    network_printf("   ov=1 keep current layers on top (anim freezes previous frame), 0 replace; omit=legacy\n");
     network_printf("pl:anim,<n> | pl:img,<n> | pl:ui,<n>       preload resource\n");
+    network_printf("pl:img,<n>,<x>,<y>,<w>,<h>,<m>,<ov>       show image (empty x/y=config, w/h=0 original)\n");
     network_printf("ul:anim,<n> | ul:img,<n> | ul:ui,<n> | ul:all   unload (incl. ml)\n");
+    network_printf("clr:ui | clr:anim | clr:img | clr:all    hide layers only (keep caches and ml)\n");
     network_printf("cn:lcd[,safe|fast] -> display stats | cn:ram -> bk:ram,<pct> | cn:esp -> bk:esp | cn:touch -> touch readings\n");
     puts("sd:info | sd:bench | sd:bench,deep");
     network_printf("cfg:read,<offset> | cfg:begin,<size>,<crc32> | cfg:data,<offset>,<hex> | cfg:end (TF text)\n");
-    network_printf("su:<idx>[,<lv>] show UI (lv 0=below anim / 1=above)\n");
+    network_printf("su:<idx>[,<lv>[,<ov>[,<x>,<y>]]] show UI; ov=1 keep+front, 0 replace; omit=legacy\n");
     network_printf("ef:1,rtc / ef:0,rtc RTC refresh\n");
     network_printf("cn:rtc,<y>,<m>,<d>,<h>,<mi>[,<s>] set RTC time\n");
     network_printf("ml:c,<num>,<kind>,(k=v,...),(mov),<lv>,<ak>  create/modify widget\n");
@@ -6584,7 +7927,7 @@ static void print_help(void)
 
 static void handle_sa_fields(char *arg, bool startup)
 {
-    char *f[8];
+    char *f[9];
     int nf = 0;
     f[nf++] = arg;
     for (char *p = arg; *p != '\0' && nf < (int)(sizeof(f) / sizeof(f[0])); p++) {
@@ -6680,6 +8023,13 @@ static void handle_sa_fields(char *arg, bool startup)
             cmd.report_back = true;
         }
     }
+    if (nf > 8) {
+        if (!parse_switch(f[8], &cmd.overlay)) {
+            ESP_LOGW(TAG, "bad sa overlay '%s' (0|1|ov)", f[8]);
+            return;
+        }
+        cmd.overlay_set = true;
+    }
     if (cmd.clean_frame >= 0 && cmd.stop_frame >= 0) {
         ESP_LOGW(TAG, "sa: stop and clean both given; only clean takes effect");
         cmd.stop_frame = -1;
@@ -6697,10 +8047,11 @@ static void handle_sa_fields(char *arg, bool startup)
     } else {
         queue_cmd(&cmd);
     }
-    ESP_LOGI(TAG, "cmd: sa:%ld x=%d y=%d m=%s%s times=%d stop=%d clean=%d back=%d",
+    ESP_LOGI(TAG, "cmd: sa:%ld x=%d y=%d m=%s%s times=%d stop=%d clean=%d back=%d overlay=%s",
              idx, cmd.x, cmd.y,
              cmd.mirror_x ? "x" : "", cmd.mirror_y ? "y" : "",
-             cmd.times, cmd.stop_frame, cmd.clean_frame, cmd.report_back);
+             cmd.times, cmd.stop_frame, cmd.clean_frame, cmd.report_back,
+             !cmd.overlay_set ? "legacy" : cmd.overlay ? "1" : "0");
 }
 
 /* pl:<class>,<num> / ul:<class>,<num> / ul:all */
@@ -6758,8 +8109,10 @@ static void handle_res_cmd(const char *arg, sys_cmd_type_t type)
     }
 
     if (cmd.res_cls != RES_CLASS_ALL) {
+        char *rf[8];
+        int rnf = num_s != NULL ? split_csv(num_s, rf, 8) : 0;
         long num;
-        if (num_s == NULL || !parse_long(num_s, &num) || num < 0) {
+        if (rnf == 0 || !parse_long(rf[0], &num) || num < 0) {
             ESP_LOGW(TAG, "missing/invalid num for '%s'", cls_s);
             print_help();
             return;
@@ -6771,14 +8124,66 @@ static void handle_res_cmd(const char *arg, sys_cmd_type_t type)
             return;
         }
         cmd.res_num = (int)num;
+        if (type == SYS_CMD_PRELOAD && cmd.res_cls == RES_CLASS_IMG && rnf > 1) {
+            if (rnf != 7) {
+                ESP_LOGW(TAG, "pl:img runtime wants idx,x,y,w,h,mirror,ov");
+                print_help();
+                return;
+            }
+            long v;
+            cmd.show = true;
+            if (rf[1][0] != '\0') {
+                if (!parse_long(rf[1], &v) || v < -240 || v >= 240) {
+                    ESP_LOGW(TAG, "bad image x '%s' (-240..239)", rf[1]);
+                    return;
+                }
+                cmd.x = (int)v;
+            }
+            if (rf[2][0] != '\0') {
+                if (!parse_long(rf[2], &v) || v < -240 || v >= 240) {
+                    ESP_LOGW(TAG, "bad image y '%s' (-240..239)", rf[2]);
+                    return;
+                }
+                cmd.y = (int)v;
+            }
+            bool ok_w = rf[3][0] == '\0', ok_h = rf[4][0] == '\0';
+            if (!ok_w && parse_long(rf[3], &v) && v >= 0 && v <= 240) {
+                cmd.w = (int)v;
+                ok_w = true;
+            }
+            if (!ok_h && parse_long(rf[4], &v) && v >= 0 && v <= 240) {
+                cmd.h = (int)v;
+                ok_h = true;
+            }
+            if (!ok_w || !ok_h) {
+                ESP_LOGW(TAG, "bad image w/h '%s,%s' (0=default, max 240)", rf[3], rf[4]);
+                return;
+            }
+            for (const char *p = rf[5]; *p != '\0'; p++) {
+                if (tolower((unsigned char)*p) == 'x') cmd.mirror_x = true;
+                else if (tolower((unsigned char)*p) == 'y') cmd.mirror_y = true;
+                else if (!ascii_ieq(rf[5], "none")) {
+                    ESP_LOGW(TAG, "bad image mirror '%s' (x|y|xy)", rf[5]);
+                    return;
+                }
+            }
+            if (!parse_switch(rf[6], &cmd.overlay)) {
+                ESP_LOGW(TAG, "bad image overlay '%s' (0|1)", rf[6]);
+                return;
+            }
+            cmd.overlay_set = true;
+        } else if (type == SYS_CMD_PRELOAD && rnf != 1) {
+            ESP_LOGW(TAG, "pl:%s,%ld has unexpected extra fields", cls_s, num);
+            return;
+        }
     }
 
     queue_cmd(&cmd);
     if (cmd.res_cls == RES_CLASS_ALL) {
         ESP_LOGI(TAG, "cmd: ul all");
     } else {
-        ESP_LOGI(TAG, "cmd: %s %s,%d", type == SYS_CMD_PRELOAD ? "pl" : "ul",
-                 cls_s, cmd.res_num);
+        ESP_LOGI(TAG, "cmd: %s %s,%d%s", type == SYS_CMD_PRELOAD ? "pl" : "ul",
+                 cls_s, cmd.res_num, cmd.show ? " (runtime show)" : "");
     }
 }
 
@@ -6914,40 +8319,88 @@ static void handle_line(char *line)
         return;
     }
 
-    /* su:<idx>[,<lv>]：显示描述型 UI；lv 0=动图下面（默认），1=上面 */
+    /* su:<idx>[,<lv>[,<ov>[,<x>,<y>]]]：显示 UI；ov 显式叠加/替换并支持定位。 */
     if (ascii_ieq_n(s, "su:", 3)) {
-        char tmp[64];
+        char tmp[96];
         snprintf(tmp, sizeof(tmp), "%s", s + 3);
-        char *comma = strchr(tmp, ',');
+        char *f[5];
+        int nf = split_csv(tmp, f, 5);
+        if (nf > 5) {
+            ESP_LOGW(TAG, "su: too many fields (idx,lv,ov,x,y)");
+            return;
+        }
+        long idx;
+        if (!parse_long(f[0], &idx) || idx < 0 || idx >= SYS_MAX_UIS) {
+            ESP_LOGW(TAG, "bad su index (0..%d)", SYS_MAX_UIS - 1);
+            print_help();
+            return;
+        }
         bool lv_set = false;
         int lv = 0;
-        if (comma != NULL) {
-            *comma = '\0';
-            char *lv_s = trim_ws(comma + 1);
+        bool overlay_set = false;
+        bool overlay = false;
+        int x = 0, y = 0;
+        if (nf >= 2) {
             long v;
-            if (!parse_long(lv_s, &v) || (v != 0 && v != 1)) {
-                ESP_LOGW(TAG, "bad su lv '%s' (0=below / 1=above animation)",
-                         lv_s);
+            if (!parse_long(f[1], &v) || (v != 0 && v != 1)) {
+                ESP_LOGW(TAG, "bad su lv '%s' (0=below / 1=above animation)", f[1]);
                 return;
             }
             lv = (int)v;
             lv_set = true;
         }
-        long idx;
-        if (!parse_long(trim_ws(tmp), &idx) ||
-            idx < 0 || idx >= SYS_MAX_UIS) {
-            ESP_LOGW(TAG, "bad su index (0..%d)", SYS_MAX_UIS - 1);
+        if (nf >= 3) {
+            if (!parse_switch(f[2], &overlay)) {
+                ESP_LOGW(TAG, "bad su overlay '%s' (0|1|ov)", f[2]);
+                return;
+            }
+            overlay_set = true;
+        }
+        if (nf >= 4 && f[3][0] != '\0') {
+            long v;
+            if (!parse_long(f[3], &v) || v < -240 || v >= 240) {
+                ESP_LOGW(TAG, "bad su x '%s' (-240..239)", f[3]);
+                return;
+            }
+            x = (int)v;
+        }
+        if (nf >= 5 && f[4][0] != '\0') {
+            long v;
+            if (!parse_long(f[4], &v) || v < -240 || v >= 240) {
+                ESP_LOGW(TAG, "bad su y '%s' (-240..239)", f[4]);
+                return;
+            }
+            y = (int)v;
+        }
+        sys_cmd_t cmd = { .type = SYS_CMD_SHOW_UI, .index = (int)idx,
+                          .lv_set = lv_set, .lv = lv, .overlay_set = overlay_set,
+                          .overlay = overlay, .x = x, .y = y };
+        queue_cmd(&cmd);
+        ESP_LOGI(TAG, "cmd: su:%ld,%d overlay=%s pos=(%d,%d)", idx, lv,
+                 overlay_set ? (overlay ? "1" : "0") : "legacy", x, y);
+        return;
+    }
+
+    /* clr:ui|anim|img|all：只隐藏当前显示层，不能用作资源卸载。 */
+    if (ascii_ieq_n(s, "clr:", 4)) {
+        char *arg = trim_ws(s + 4);
+        uint8_t mask = 0;
+        if (ascii_ieq(arg, "ui")) {
+            mask = CLEAR_MASK_UI;
+        } else if (ascii_ieq(arg, "anim")) {
+            mask = CLEAR_MASK_ANIM;
+        } else if (ascii_ieq(arg, "img")) {
+            mask = CLEAR_MASK_IMG;
+        } else if (ascii_ieq(arg, "all")) {
+            mask = CLEAR_MASK_ANIM | CLEAR_MASK_IMG | CLEAR_MASK_UI;
+        } else {
+            ESP_LOGW(TAG, "clr: want clr:ui|anim|img|all");
             print_help();
             return;
         }
-        sys_cmd_t cmd = { .type = SYS_CMD_SHOW_UI, .index = (int)idx,
-                          .lv_set = lv_set, .lv = lv };
+        sys_cmd_t cmd = { .type = SYS_CMD_CLEAR, .clear_mask = mask };
         queue_cmd(&cmd);
-        if (lv_set) {
-            ESP_LOGI(TAG, "cmd: su:%ld,%d", idx, lv);
-        } else {
-            ESP_LOGI(TAG, "cmd: su:%ld", idx);
-        }
+        ESP_LOGI(TAG, "cmd: clr:%s", arg);
         return;
     }
 
@@ -7102,6 +8555,11 @@ static bool event_interrupts_anim(int ev_id)
             event_cmd_is(ev->actions[i], "ul")) {
             return true;
         }
+        if (event_cmd_is(ev->actions[i], "clr")) {
+            const char *arg = ev->actions[i] + 4;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (ascii_ieq(arg, "anim") || ascii_ieq(arg, "all")) return true;
+        }
     }
     return false;
 }
@@ -7211,7 +8669,7 @@ static void ui_binding_fire(int ev_id)
             } else {
                 /* Web canvases are opaque and normally sit above the animation. */
                 if (b.action == UI_BIND_PLAY && s_cfg.anims[b.target].valid)
-                    ui_show_index(i, true, 0);
+        ui_show_index(i, true, 0, 0, 0, false, false);
                 char cmd[16] = "sa:stop";
                 if (b.action == UI_BIND_PLAY || b.action == UI_BIND_SHOW)
                     snprintf(cmd, sizeof(cmd), "%s:%u",
@@ -7407,6 +8865,7 @@ static bool line_ready_short(void)
            ascii_ieq_n(s_line.buf, "pl:", 3) ||
            ascii_ieq_n(s_line.buf, "ul:", 3) ||
            ascii_ieq_n(s_line.buf, "su:", 3) ||
+           ascii_ieq_n(s_line.buf, "clr:", 4) ||
            ascii_ieq_n(s_line.buf, "ef:", 3) ||
            ascii_ieq_n(s_line.buf, "ev:", 3) ||
            ascii_ieq_n(s_line.buf, "ml:", 3) ||
@@ -7561,6 +9020,12 @@ void app_main(void)
         ui_init();
         xTaskCreatePinnedToCore(render_task, "sys_render", 8192, NULL, 3, NULL,
                                 CONFIG_FREERTOS_NUMBER_OF_CORES - 1);
+        if (xTaskCreatePinnedToCore(anim_packed_decode_worker, "anim_decode",
+                                    4096, NULL, 2, &s_pdecode_task,
+                                    CONFIG_FREERTOS_NUMBER_OF_CORES - 1) != pdPASS) {
+            s_pdecode_task = NULL;
+            ESP_LOGW(TAG, "packed animation decode task unavailable; using sync decode");
+        }
     } else {
         ESP_LOGE(TAG, "display init FAILED");
     }

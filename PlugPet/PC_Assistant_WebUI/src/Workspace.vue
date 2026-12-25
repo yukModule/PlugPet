@@ -2,8 +2,21 @@
 import { ref, computed } from "vue";
 import Media from "./Media.vue";
 const media = ref(false);
+import { bridge, channel, localHost } from "./bridge";
+import { storage } from "./files";
+import { autoIndexResources, describeIndex } from "./resourceIndex";
 import { watch, watchEffect } from "vue";
+import { onMounted, onUnmounted } from "vue";
 import { defaults, thresholds, type sample } from "./touch";
+import {
+  buildCommand,
+  defaultCommand,
+  draftError,
+  parseCommand,
+  rawCommandError,
+  type ClearTarget,
+  type CommandDraft,
+} from "./commands";
 const scale = computed(() =>
   Math.max(30, ...(props.live ?? []).map((c) => c.press * 1.25)),
 );
@@ -123,12 +136,38 @@ const input = ref<HTMLInputElement>(),
   inspection = ref(""),
   cmd = ref(""),
   edit = ref(-1);
-const anim = ref(0),
-  x = ref(-1),
-  y = ref(-1),
-  loops = ref(0),
-  mirror = ref(""),
-  back = ref(false);
+const draft = ref<CommandDraft | null>(null);
+const cmdError = computed(() =>
+  draft.value ? draftError(draft.value) : rawCommandError(cmd.value),
+);
+const overlayHint = computed(() => {
+  const d = draft.value;
+  if (!d || d.kind === "clear") return "";
+  if (!d.overlay)
+    return "替换当前画面：先隐藏原有的界面、图片和动画，再单独显示当前内容。";
+  return d.kind === "anim"
+    ? "上一帧画面会冻结为背景，再在背景上播放当前动画；背景不会跟随旧画面变化。"
+    : "保留当前画面作为背景，把当前内容叠在最前；透明区域可透出下方内容。";
+});
+const clearHint = computed(() => {
+  const d = draft.value;
+  if (!d || d.kind !== "clear") return "";
+  const scope =
+    d.clearTarget === "ui"
+      ? "全部界面"
+      : d.clearTarget === "anim"
+        ? "动画及其冻结的叠加快照"
+        : d.clearTarget === "img"
+          ? "全部图片"
+          : "全部界面、动画和图片";
+  return `将隐藏${scope}。素材缓存和动态组件会保留，可用资源按钮重新显示。`;
+});
+const clearOptions: ReadonlyArray<readonly [ClearTarget, string, string]> = [
+  ["all", "全部画面", "隐藏全部界面、动画和图片"],
+  ["ui", "全部界面", "只隐藏界面，保留动画和图片"],
+  ["anim", "动画和叠加快照", "停止当前动画并隐藏冻结的叠加快照"],
+  ["img", "全部图片", "只隐藏图片，保留界面和动画"],
+];
 const info = [
   "松开时立即执行",
   "按下时立即执行",
@@ -165,7 +204,74 @@ function persist() {
 function reset() {
   edit.value = -1;
   cmd.value = "";
+  draft.value = null;
 }
+let discoveryToken = 0;
+async function hostCardPaths() {
+  const result = await bridge<{ files: { path: string }[] }>("sdcardScan");
+  return result.files.map((file) => file.path);
+}
+async function deviceCardPaths(ip: string) {
+  const controller = new AbortController();
+  const api = storage(await channel(ip, "files"), controller.signal);
+  const paths: string[] = [];
+  async function walk(directory: string) {
+    for (const entry of await api.list(directory)) {
+      const path = directory ? directory + "/" + entry.name : entry.name;
+      if (entry.folder) await walk(path);
+      else paths.push(path);
+    }
+  }
+  await walk("");
+  return paths;
+}
+async function discoverResources(raw: string) {
+  if (!raw) return;
+  const token = ++discoveryToken;
+  let paths: string[] = [], place = "";
+  try {
+    if (props.connected && props.wifiIp) {
+      place = "设备 TF 卡";
+      try {
+        paths = await deviceCardPaths(props.wifiIp);
+      } catch (error) {
+        if (!localHost) throw error;
+        place = "本地 sdcard";
+        paths = await hostCardPaths();
+      }
+    } else if (localHost) {
+      place = "本地 sdcard";
+      paths = await hostCardPaths();
+    } else return;
+  } catch (error) {
+    if (token === discoveryToken && text.value === raw)
+      inspection.value = "未能自动检查素材：" + String(error).replace(/^Error:\s*/, "");
+    return;
+  }
+  if (token !== discoveryToken || text.value !== raw) return;
+  const indexed = autoIndexResources(raw, paths);
+  if (!indexed.added.length) return;
+  text.value = indexed.text;
+  inspection.value = describeIndex(indexed.added) + "。" + place + "上未写入索引的素材现在可以选用。";
+  status.value = "已加载配置，并自动补入素材索引。索引目前只在工作区中，点击「写入配置」后设备才会识别。";
+  persist();
+}
+function selectEvents() {
+  media.value = false;
+  tuning.value = false;
+  if (props.visible && text.value) void discoverResources(text.value);
+}
+function rediscoverOnReturn() {
+  if (props.visible && text.value) void discoverResources(text.value);
+}
+onMounted(() => {
+  window.addEventListener("focus", rediscoverOnReturn);
+  document.addEventListener("visibilitychange", rediscoverOnReturn);
+});
+onUnmounted(() => {
+  window.removeEventListener("focus", rediscoverOnReturn);
+  document.removeEventListener("visibilitychange", rediscoverOnReturn);
+});
 function replace(raw: string, name: string, files?: File[]) {
   parseConfig(raw);
   if (
@@ -175,13 +281,17 @@ function replace(raw: string, name: string, files?: File[]) {
   )
     return;
   original = raw;
-  inspection.value = files ? inspectFiles(raw, files) : "";
-  text.value = raw;
+  const indexed = files
+    ? autoIndexResources(raw, files.map((file) => file.webkitRelativePath.split("/").slice(1).join("/")))
+    : { text: raw, added: [] };
+  inspection.value = files ? inspectFiles(indexed.text, files) : "";
+  text.value = indexed.text;
   source.value = name;
   index.value = 0;
   reset();
-  status.value = "已加载配置。素材仍保存在 TF 卡，不通过串口传图。";
+  status.value = "已加载配置。" + (indexed.added.length ? describeIndex(indexed.added) + "。" : "") + "素材仍保存在 TF 卡，不通过串口传图。";
   persist();
+  if (!files) void discoverResources(indexed.text);
 }
 function inspectFiles(raw: string, files: File[]) {
   const paths = new Set(
@@ -262,6 +372,42 @@ function store(list: string[]) {
     status.value = String(err);
   }
 }
+function syncDraft() {
+  draft.value = parseCommand(cmd.value)?.draft ?? null;
+}
+function editAction(i: number, line: string) {
+  edit.value = i;
+  cmd.value = line;
+  syncDraft();
+}
+function chooseResource(r: { kind: string; id: number }) {
+  if (r.kind !== "anim" && r.kind !== "img" && r.kind !== "ui") return;
+  draft.value = defaultCommand(r.kind, r.id);
+  cmd.value = buildCommand(draft.value);
+}
+function chooseClear(target: ClearTarget) {
+  draft.value = { ...defaultCommand("clear", 0), clearTarget: target };
+  cmd.value = buildCommand(draft.value);
+}
+function updateNumber(
+  key: "index" | "x" | "y" | "loops",
+  nullable: boolean,
+  event: Event,
+) {
+  const d = draft.value;
+  if (!d || d.kind === "clear") return;
+  const raw = (event.target as HTMLInputElement).value;
+  const value = raw === "" ? null : Number(raw);
+  if (key === "x" || key === "y") d[key] = nullable ? value : (value ?? 0);
+  else d[key] = value ?? 0;
+}
+watch(
+  draft,
+  (value) => {
+    if (value) cmd.value = buildCommand(value);
+  },
+  { deep: true },
+);
 function change(i: number, d: number) {
   const list = actions.value.slice();
   const [s] = list.splice(i, 1);
@@ -269,38 +415,38 @@ function change(i: number, d: number) {
   store(list);
 }
 function apply() {
+  if (cmdError.value) {
+    status.value = cmdError.value;
+    return;
+  }
   const list = actions.value.slice();
   list[edit.value < 0 ? list.length : edit.value] = cmd.value.trim();
   store(list);
 }
 function build() {
-  if (
-    ![x.value, y.value, loops.value, anim.value].every(Number.isInteger) ||
-    loops.value < 0 ||
-    loops.value > 65535 ||
-    ![x.value, y.value].every((v) => v >= -1 && v < 240) ||
-    anim.value < 0 ||
-    anim.value > 15 ||
-    (back.value && !loops.value)
-  ) {
-    status.value = "检查编号、坐标与次数。完成回报需要有限播放次数。";
+  if (!draft.value) {
+    status.value = "请选择资源或清除范围，或手动输入受支持的显示指令。";
     return;
   }
-  cmd.value =
-    "sa:" +
-    [
-      anim.value,
-      x.value === -1 ? "" : x.value,
-      y.value === -1 ? "" : y.value,
-      mirror.value,
-      loops.value,
-    ].join(",") +
-    (back.value ? ",,,b" : "");
+  if (cmdError.value) {
+    status.value = cmdError.value;
+    return;
+  }
+  cmd.value = buildCommand(draft.value);
+  status.value =
+    draft.value.kind === "clear"
+      ? "清除指令已更新。它只隐藏画面，不卸载素材缓存或删除动态组件。"
+      : draft.value.overlay
+        ? "已生成叠加指令：当前内容会显示在上一画面之上。"
+        : "已生成替换指令：当前内容将替换已有画面，再添加到事件或立即执行。";
 }
 async function run(line: string) {
   try {
     checkCommand(line);
-    await props.send(line.replace(/^(sa|su|ev|pl|ul|ef|cn),/i, "$1:"));
+    const problem =
+      draft.value && line === cmd.value ? cmdError.value : rawCommandError(line);
+    if (problem) throw Error(problem);
+    await props.send(line.replace(/^(sa|su|ev|pl|ul|ef|cn|clr),/i, "$1:"));
     status.value = "已发送 " + line;
   } catch (err) {
     status.value = String(err);
@@ -356,6 +502,13 @@ async function transfer(write: boolean) {
     emit("transfer", false);
   }
 }
+watch(
+  () => [props.visible, props.connected, props.wifiIp],
+  ([visible]) => {
+    if (visible && text.value) void discoverResources(text.value);
+  },
+  { immediate: true },
+);
 </script>
 <template>
   <fieldset :disabled="pending || (transferring && !writingMedia)" class="work">
@@ -363,10 +516,7 @@ async function transfer(write: boolean) {
       <div class="sections">
         <button
           :class="{ chosen: !media && !tuning }"
-          @click="
-            media = false;
-            tuning = false;
-          "
+          @click="selectEvents"
         >
           <MousePointer2 />触摸事件
         </button>
@@ -611,10 +761,7 @@ async function transfer(write: boolean) {
               </button>
               <button
                 title="编辑"
-                @click="
-                  edit = i;
-                  cmd = s;
-                "
+                @click="editAction(i, s)"
               >
                 <Pencil />
               </button>
@@ -628,51 +775,167 @@ async function transfer(write: boolean) {
               }}
             </div>
             <h4>指令编辑器</h4>
-            <div class="resources">
+            <div class="resources" aria-label="选择要显示的资源">
               <button
                 v-for="r in cfg.resources"
-                @click="
-                  r.kind === 'anim'
-                    ? ((anim = r.id), (cmd = 'sa:' + r.id))
-                    : (cmd = (r.kind === 'img' ? 'pl:img,' : 'su:') + r.id)
-                "
+                :key="r.kind + ':' + r.id"
+                :class="{
+                  active: draft?.kind === r.kind && draft?.index === r.id,
+                }"
+                @click="chooseResource(r)"
               >
                 {{
                   r.kind === "anim"
                     ? "动画"
                     : r.kind === "img"
-                      ? "预载图片"
+                      ? "图片"
                       : "界面"
                 }}
                 {{ r.id }} · {{ r.name }}
               </button>
             </div>
-            <div class="tools params">
-              <label>动画<input type="number" v-model.number="anim" /></label>
-              <label>X<input type="number" v-model.number="x" /></label>
-              <label>Y<input type="number" v-model.number="y" /></label>
-              <label>次数<input type="number" v-model.number="loops" /></label>
-              <select v-model="mirror">
-                <option value="">原图</option>
-                <option value="x">水平翻转</option>
-                <option value="y">垂直翻转</option>
-                <option value="xy">双向翻转</option>
-              </select>
-              <label><input type="checkbox" v-model="back" />回报</label>
-              <button @click="build">生成指令</button>
+            <div class="clearBar" aria-label="清除当前画面">
+              <span>清除画面</span>
+              <button
+                v-for="option in clearOptions"
+                :key="option[0]"
+                :title="option[2]"
+                :class="{
+                  active:
+                    draft?.kind === 'clear' &&
+                    draft.clearTarget === option[0],
+                }"
+                @click="chooseClear(option[0])"
+              >
+                {{ option[1] }}
+              </button>
             </div>
-            <p>坐标 -1 居中，次数 0 循环。可选择资源或手动输入串口指令。</p>
+            <p class="clearHint">
+              仅隐藏当前显示内容，保留素材缓存和动态组件，可立即重新显示。
+            </p>
+            <div v-if="draft && draft.kind === 'clear'" class="commandNote">
+              <strong>清除当前画面</strong>
+              <span>{{ clearHint }}</span>
+            </div>
+            <template v-else-if="draft">
+              <label class="overlayChoice">
+                <input type="checkbox" v-model="draft.overlay" />
+                <span>
+                  <strong>叠加显示到上一画面</strong>
+                  <small>勾选后保留已有画面，把当前内容叠在最前；关闭则替换上一画面。</small>
+                </span>
+              </label>
+              <p class="modeHint">{{ overlayHint }}</p>
+              <div class="tools params">
+                <label>
+                  {{
+                    draft.kind === "anim"
+                      ? "动画"
+                      : draft.kind === "img"
+                        ? "图片"
+                        : "界面"
+                  }}
+                  <input
+                    type="number"
+                    min="0"
+                    :value="draft.index"
+                    @input="updateNumber('index', false, $event)"
+                  />
+                </label>
+                <label>
+                  X
+                  <input
+                    type="number"
+                    min="-240"
+                    max="239"
+                    :placeholder="
+                      draft.kind === 'anim'
+                        ? '居中'
+                        : draft.kind === 'img'
+                          ? '默认位置'
+                          : '0'
+                    "
+                    :value="draft.x ?? ''"
+                    @input="updateNumber('x', true, $event)"
+                  />
+                </label>
+                <label>
+                  Y
+                  <input
+                    type="number"
+                    min="-240"
+                    max="239"
+                    :placeholder="
+                      draft.kind === 'anim'
+                        ? '居中'
+                        : draft.kind === 'img'
+                          ? '默认位置'
+                          : '0'
+                    "
+                    :value="draft.y ?? ''"
+                    @input="updateNumber('y', true, $event)"
+                  />
+                </label>
+                <template v-if="draft.kind === 'anim'">
+                  <label>
+                    次数
+                    <input
+                      type="number"
+                      min="0"
+                      max="65535"
+                      :value="draft.loops"
+                      @input="updateNumber('loops', false, $event)"
+                    />
+                  </label>
+                  <select v-model="draft.mirror" aria-label="动画镜像">
+                    <option value="">原图</option>
+                    <option value="x">水平翻转</option>
+                    <option value="y">垂直翻转</option>
+                    <option value="xy">双向翻转</option>
+                  </select>
+                  <label>
+                    <input type="checkbox" v-model="draft.reportBack" />完成回报
+                  </label>
+                </template>
+                <button :disabled="!!cmdError" @click="build">生成指令</button>
+              </div>
+              <p v-if="draft.kind === 'anim'" class="fieldHint">
+                X/Y 留空或 -1 表示居中，次数 0 循环。完成回报需要有限播放次数。
+              </p>
+              <p v-else-if="draft.kind === 'img'" class="fieldHint">
+                图片会立即加载并显示；X/Y 留空时沿用图片配置的位置。
+              </p>
+              <p v-else class="fieldHint">
+                界面会显示在最前；X/Y 是界面左上角的屏幕坐标。
+              </p>
+            </template>
+            <p v-else>
+              选择上方资源或清除范围，可设置叠加与位置；也可以直接手动输入串口指令。
+            </p>
+            <p v-if="cmdError" class="commandError" role="alert">
+              {{ cmdError }}
+            </p>
             <input
+              aria-label="串口指令"
               placeholder="例如 sa:0 或 su:0"
               v-model="cmd"
+              @input="draft = null"
+              @change="syncDraft"
               @keydown.enter.prevent="cmd && text && apply()"
             />
             <div class="tools bottom">
               <button @click="reset">清空</button><span class="grow"></span>
-              <button :disabled="!cmd || !connected" @click="run(cmd)">
+              <button
+                :disabled="!cmd || !connected || !!cmdError"
+                @click="run(cmd)"
+              >
                 立即执行
               </button>
-              <button class="primary" :disabled="!cmd || !text" @click="apply">
+              <button
+                class="primary"
+                :disabled="!cmd || !text || !!cmdError"
+                @click="apply"
+              >
                 <Plus />{{ edit === -1 ? "添加到事件" : "更新指令" }}
               </button>
             </div>
@@ -1086,8 +1349,129 @@ h4 {
 .params button:hover {
   color: var(--accent);
 }
+.resources button.active {
+  color: var(--accent);
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
 .params button {
   background: var(--soft);
   color: var(--accent);
+}
+.params button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.clearBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+.clearBar > span {
+  margin-right: 2px;
+  color: var(--sub);
+  font-size: 12px;
+}
+.clearBar button {
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--sub);
+  background: var(--bg);
+  font-size: 11px;
+  cursor: pointer;
+}
+.clearBar button:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.clearBar button.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.clearHint {
+  margin: 6px 0 0 !important;
+  font-size: 11px !important;
+  line-height: 1.5 !important;
+}
+.commandNote {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 14px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--soft);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.commandNote strong {
+  color: var(--accent);
+  font-size: 13px;
+}
+.commandNote span {
+  color: var(--sub);
+}
+.overlayChoice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 14px 0 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface, var(--bg));
+  cursor: pointer;
+}
+.overlayChoice input {
+  flex: none;
+  width: auto;
+  padding: 0;
+  margin-top: 3px;
+}
+.overlayChoice span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.overlayChoice strong {
+  font-size: 12px;
+}
+.overlayChoice small {
+  color: var(--sub);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.modeHint {
+  margin: 0 0 6px !important;
+  padding: 7px 9px;
+  border-left: 2px solid var(--accent);
+  border-radius: 3px;
+  background: var(--soft);
+  font-size: 11px !important;
+  line-height: 1.55 !important;
+}
+.params input[type="checkbox"] {
+  flex: none;
+  width: auto;
+  padding: 0;
+}
+.fieldHint {
+  margin: 0 0 8px !important;
+  font-size: 11px !important;
+  line-height: 1.5 !important;
+}
+.commandError {
+  margin: 0 0 8px !important;
+  color: #b42318;
+  font-size: 12px !important;
+}
+.dark .commandError {
+  color: #ff8a80;
 }
 </style>

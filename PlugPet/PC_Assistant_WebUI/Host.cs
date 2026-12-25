@@ -266,6 +266,57 @@ class Host {
     static string Digest(byte[] data) {
         using(var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(data)).Replace("-","").ToLowerInvariant();
     }
+    static readonly uint[] crcTable=Enumerable.Range(0,256).Select(n=>{
+        uint v=(uint)n;
+        for(int i=0;i<8;i++) v=(v&1)!=0 ? 0xedb88320u^(v>>1) : v>>1;
+        return v;
+    }).ToArray();
+    static string Crc32(string path) {
+        uint crc=0xffffffffu;
+        using(var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)) {
+            var block=new byte[32768];
+            int n;
+            while((n=stream.Read(block,0,block.Length))>0)
+                for(int i=0;i<n;i++) crc=crcTable[(crc^block[i])&0xff]^(crc>>8);
+        }
+        return (~crc).ToString("x8");
+    }
+    static string CardRoot() {
+        string card=Path.GetFullPath(Path.Combine(root,"sdcard"));
+        Require(Directory.Exists(card),"未找到本地 sdcard 文件夹");
+        return card;
+    }
+    static string CardFile(string card,string relative) {
+        Require(!String.IsNullOrEmpty(relative) && relative.Length<=400 &&
+            relative.IndexOfAny(new[]{'\\',':','\0','*','?','"','<','>','|'})<0 &&
+            relative.Split('/').All(part=>part.Length>0 && part!="." && part!=".."),"无效素材路径");
+        string path=Path.GetFullPath(Path.Combine(card,relative.Replace('/',Path.DirectorySeparatorChar)));
+        Require(path.StartsWith(card+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),"无效素材路径");
+        Require(File.Exists(path),"文件不存在");
+        return path;
+    }
+    static object SdcardFiles(string action,Map b) {
+        string card=CardRoot();
+        if(action=="sdcardScan") {
+            string margin=card+Path.DirectorySeparatorChar;
+            var files=Directory.GetFiles(card,"*",SearchOption.AllDirectories)
+                .Select(path=>new {path=path.Substring(margin.Length).Replace('\\','/'),size=new FileInfo(path).Length})
+                .OrderBy(item=>item.path,StringComparer.OrdinalIgnoreCase).ToArray();
+            return new {files};
+        }
+        Require(action=="sdcardCrc","未知储存操作");
+        var requested=b.ContainsKey("paths") ? b["paths"] as object[] : null;
+        Require(requested!=null && requested.Length<=1024,"素材列表无效");
+        var rows=new List<object>();
+        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var item in requested) {
+            string relative=item as string;
+            Require(relative!=null && seen.Add(relative),"素材路径无效或重复");
+            string path=CardFile(card,relative);
+            rows.Add(new {path=relative,crc=Crc32(path)});
+        }
+        return new {files=rows.ToArray()};
+    }
     static byte[] PublishedPage(string tag) {
         const string repo="yukModule/PlugPet";
         var parser=new JavaScriptSerializer();
@@ -280,7 +331,7 @@ class Host {
         Require(verified,"发布清单校验失败");
         var info=(Map)parser.DeserializeObject(utf.GetString(manifest));
         int hostApi=(int)info["hostApi"];
-        Require((string)info["version"]==tag.Substring(tag.Length-6) && hostApi>=1 && hostApi<=2,"请下载完整包升级服务");
+        Require((string)info["version"]==tag.Substring(tag.Length-6) && hostApi>=1 && hostApi<=3,"请下载完整包升级服务");
         byte[] html=Fetch(url+"PC_Assistant.html",8388608);
         Require(Digest(html)==(string)info["htmlSha256"] && utf.GetString(html).Contains("name=\"plugpet-version\" content=\""+info["version"]+"\""),"页面校验失败");
         return html;
@@ -380,6 +431,7 @@ class Host {
         string op=(string)b["op"];
         if(op=="webUpdate") return UpdatePage(b);
         if(op=="backgroundCast")return BackgroundCast.Api(b);
+        if(op=="sdcardScan" || op=="sdcardCrc") return SdcardFiles(op,b);
         if(op=="wifiProfile") {
             string path=Path.Combine(dir,"wireless.dat");
             if(b.ContainsKey("enable")) {

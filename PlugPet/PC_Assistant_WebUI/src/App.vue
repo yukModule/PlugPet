@@ -4,8 +4,9 @@ import { onMounted } from "vue";
 import { initUpdate, available, version as webVersion } from "./webUpdate";
 onMounted(() => initUpdate(() => connected.value || busy.value || transfer.value));
 import Network from "./Network.vue";
+import Storage from "./Storage.vue";
 import Cast from "./Cast.vue";
-import { PanelLeft, MonitorPlay, Wifi } from "lucide-vue-next";
+import { PanelLeft, MonitorPlay, Wifi, HardDrive } from "lucide-vue-next";
 import { ref, computed, watch, nextTick, onUnmounted } from "vue";
 import {
   Grid2X2,
@@ -18,6 +19,7 @@ import {
   AlignEndHorizontal,
   Image as Picture,
   Gauge,
+  Activity,
   ChartLine,
   Layers,
   PanelsTopLeft,
@@ -63,8 +65,11 @@ import {
   Check,
   Scan,
   Monitor,
+  RotateCw,
+  RotateCcw,
+  FlipHorizontal2,
+  FlipVertical2,
 } from "lucide-vue-next";
-import ClockText from "./ClockText.vue";
 import { readDraft, writeDraft } from "./drafts";
 import { Search, GripVertical, AlertCircle } from "lucide-vue-next";
 import JSZip from "jszip";
@@ -188,6 +193,17 @@ import {
   type Layer,
   type Project,
 } from "./project";
+import {
+  canSignal,
+  defaultSignalForKind,
+  demoSignal,
+  filterSignals,
+  formatSignal,
+  signalById,
+  signalTemplateError,
+  signalTemplateHint,
+  type SignalId,
+} from "./signals";
 const icons = {
   image: Picture,
   arc: Gauge,
@@ -211,6 +227,66 @@ function initial() {
 const p = ref<Project>(initial()),
   sel = ref(Math.max(0, p.value.layers.length - 2)),
   a = computed(() => p.value.layers[sel.value]);
+const signalSearch = ref(""),
+  signalHelp = ref(false),
+  signalTick = ref(Date.now());
+const availableSignals = computed(() =>
+  a.value && canSignal(a.value.kind)
+    ? filterSignals(a.value.kind, signalSearch.value)
+    : [],
+);
+const signalError = computed(() => {
+  const l = a.value;
+  return l?.signal && (l.kind === "label" || l.kind === "button")
+    ? signalTemplateError(l.signal, l.kind, l.text)
+    : "";
+});
+const signalTimer = window.setInterval(() => (signalTick.value = Date.now()), 1000);
+onUnmounted(() => clearInterval(signalTimer));
+watch(sel, () => {
+  signalSearch.value = "";
+  signalHelp.value = false;
+});
+function toggleSignal(event: Event) {
+  const l = a.value;
+  if (!l || l.locked) return;
+  remember();
+  if ((event.target as HTMLInputElement).checked) {
+    const id = defaultSignalForKind(l.kind);
+    l.signal = id;
+    if (l.kind === "label" || l.kind === "button")
+      l.text = signalById(id)!.template;
+  } else {
+    delete l.signal;
+  }
+}
+function chooseSignal(id: SignalId) {
+  const l = a.value;
+  if (!l || l.locked || l.signal === id) return;
+  remember();
+  l.signal = id;
+  if (l.kind === "label" || l.kind === "button")
+    l.text = signalById(id)!.template;
+}
+function clearSignalSearch() {
+  signalSearch.value = "";
+}
+function previewText(l: Layer) {
+  if (!l.signal || (l.kind !== "label" && l.kind !== "button")) return l.text;
+  const now = new Date(signalTick.value);
+  const value =
+    l.signal === "clock"
+      ? -1
+      : demoSignal(l.signal, Math.floor(now.getTime() / 1000));
+  return formatSignal(l.signal, l.text, value, now);
+}
+function previewAmount(l: Layer) {
+  if (!l.signal) return l.value;
+  const signal = signalById(l.signal);
+  return signal?.percent
+    ? demoSignal(signal.id, Math.floor(signalTick.value / 1000))
+    : l.value;
+}
 const search = ref(""),
   renaming = ref(-1),
   renameText = ref(""),
@@ -425,7 +501,26 @@ function drag(e: PointerEvent, i: number, corner?: Corner) {
       started = true;
     }
     if (corner) {
-      Object.assign(target, resize(initial, corner, dx, dy, ev.shiftKey));
+      const radians = ((initial.rotate || 0) * Math.PI) / 180,
+        cos = Math.cos(radians),
+        sin = Math.sin(radians),
+        mx = (initial.mirror || "").includes("x") ? -1 : 1,
+        my = (initial.mirror || "").includes("y") ? -1 : 1,
+        // 把画布上的位移换到控件自身的轴向，旋转和镜像后仍能抓住角点缩放。
+        localX = mx * (cos * dx + sin * dy),
+        localY = my * (-sin * dx + cos * dy),
+        next = resize(initial, corner, localX, localY, ev.shiftKey),
+        halfW = ((next.w - initial.w) * (corner.endsWith("e") ? 1 : -1)) / 2,
+        halfH = ((next.h - initial.h) * (corner.startsWith("s") ? 1 : -1)) / 2,
+        shiftX = cos * mx * halfW - sin * my * halfH,
+        shiftY = sin * mx * halfW + cos * my * halfH,
+        centerX = initial.x + initial.w / 2 + shiftX,
+        centerY = initial.y + initial.h / 2 + shiftY;
+      target.x = clamp(centerX - next.w / 2, 240 - next.w);
+      target.y = clamp(centerY - next.h / 2, 240 - next.h);
+      target.w = next.w;
+      target.h = next.h;
+      target.text = next.text;
       gesture.value = target.w + " × " + target.h + " px";
     } else {
       const enabled = snap.value && !ev.altKey;
@@ -466,6 +561,50 @@ function adjust(k: (typeof dims)[number] | "radius" | "value", ev: Event) {
     l.radius = clamp(+field.value, Math.min(l.w, l.h, 120), 1);
   } else l[k] = clamp(+field.value, max[k]);
   field.value = String(l[k]);
+}
+function transformStyle(l: Pick<Layer, "rotate" | "mirror">) {
+  if (!l.rotate && !l.mirror) return undefined;
+  return (
+    "rotate(" +
+    (l.rotate || 0) +
+    "deg) scale(" +
+    (l.mirror.includes("x") ? -1 : 1) +
+    "," +
+    (l.mirror.includes("y") ? -1 : 1) +
+    ")"
+  );
+}
+function setRotate(ev: Event) {
+  const field = ev.target as HTMLInputElement,
+    l = a.value;
+  if (!l || l.locked) return;
+  const raw = field.value.trim();
+  if (raw === "" || !Number.isFinite(Number(raw))) {
+    field.value = String(l.rotate);
+    return;
+  }
+  const rotate = ((Math.round(Number(raw)) % 360) + 360) % 360;
+  if (rotate !== l.rotate) {
+    remember();
+    l.rotate = rotate;
+  }
+  field.value = String(rotate);
+}
+function turn(deg: number) {
+  const l = a.value;
+  if (!l || l.locked) return;
+  remember();
+  l.rotate = (l.rotate + deg + 360) % 360;
+}
+function toggleMirror(axis: "x" | "y") {
+  const l = a.value;
+  if (!l || l.locked) return;
+  remember();
+  const other = axis === "x" ? "y" : "x";
+  l.mirror = (
+    (l.mirror.includes(axis) ? "" : axis) +
+    (l.mirror.includes(other) ? other : "")
+  ) as Layer["mirror"];
 }
 const clipboard = ref<Layer>();
 const menu = ref<{
@@ -673,6 +812,7 @@ function menuKey(e: KeyboardEvent) {
 const manager = ref<InstanceType<typeof PluginManager>>();
 const network = ref<InstanceType<typeof Network>>();
 const ntpActive = ref(false);
+const firmwareVersion = ref("");
 const collapsed = ref(false);
 try { collapsed.value = localStorage.getItem("plugpet.compact") === "1"; } catch {}
 watch(collapsed, value => {
@@ -684,6 +824,7 @@ const destinations = [
   { key: "工作区", label: "工作区", icon: Layers },
   { key: "插件管理", label: "插件管理", icon: Puzzle },
   { key: "网络与系统", label: "网络与系统", icon: Wifi },
+  { key: "备份与储存", label: "备份与储存", icon: HardDrive },
   { key: "无线投屏", label: "无线投屏", icon: MonitorPlay },
   { key: "设备串口", label: "串口终端", icon: Terminal },
 ];
@@ -1526,6 +1667,7 @@ function log(s: string) {
     network.value?.receive(s);
     if (s.startsWith("net:state,") || s === "net:time,sntp") {
       ntpActive.value = s === "net:time,sntp" || s.split(",")[8] === "1";
+      if (s.startsWith("net:state,")) firmwareVersion.value = s.split(",")[10] || "";
       if (ntpActive.value) clockStatus.value = "已使用网络时间";
     }
   }
@@ -2022,6 +2164,7 @@ async function connect(com = "", ip = "") {
                   )
                     ? 0
                     : l.radius + 'px',
+                  transform: transformStyle(l),
                 }"
                 @pointerdown.stop="drag($event, i)"
               >
@@ -2065,29 +2208,25 @@ async function connect(com = "", ip = "") {
                   <template v-else>
                     <circle
                       v-for="part in [0, 1]"
-                      v-show="!part || l.value"
+                      v-show="!part || previewAmount(l)"
                       :cx="l.w / 2"
                       :cy="l.h / 2"
                       :r="Math.max(0, (Math.min(l.w, l.h) - l.radius) / 2)"
                       pathLength="360"
                       :transform="'rotate(135 ' + l.w / 2 + ' ' + l.h / 2 + ')'"
                       :stroke="part ? l.color : l.bg"
-                      :stroke-dasharray="(part ? l.value * 2.7 : 270) + ' 360'"
+                      :stroke-dasharray="(part ? previewAmount(l) * 2.7 : 270) + ' 360'"
                     />
                   </template>
                 </svg>
-                <ClockText
-                  v-if="l.kind === 'label' && /%[HMSYmd]/.test(l.text)"
-                  :text="l.text"
-                />
-                <span v-else-if="l.kind === 'label' || l.kind === 'button'">{{
-                  l.text
+                <span v-if="l.kind === 'label' || l.kind === 'button'">{{
+                  previewText(l)
                 }}</span>
                 <div
                   v-if="l.kind === 'bar'"
                   :style="{
                     background: l.color,
-                    width: l.value + '%',
+                    width: previewAmount(l) + '%',
                     height: '100%',
                     marginRight: 'auto',
                     borderRadius: 'inherit',
@@ -2112,6 +2251,7 @@ async function connect(com = "", ip = "") {
                   top: a.y * zoom + 'px',
                   width: a.w * zoom + 'px',
                   height: a.h * zoom + 'px',
+                  transform: transformStyle(a),
                 }"
               >
                 <template v-if="!a.locked">
@@ -2278,11 +2418,182 @@ async function connect(com = "", ip = "") {
                 /></label>
               </div>
             </section>
+            <section class="transformPanel">
+              <h3><RotateCw />变换</h3>
+              <div class="rotationRow">
+                <label
+                  >旋转角度
+                  <span class="angleInput"
+                    ><input
+                      type="number"
+                      min="0"
+                      max="359"
+                      step="1"
+                      aria-label="旋转角度（度）"
+                      :value="a.rotate"
+                      @change="setRotate"
+                    /><span>°</span></span
+                  >
+                </label>
+                <button
+                  type="button"
+                  title="逆时针旋转 90°"
+                  aria-label="逆时针旋转 90 度"
+                  @click="turn(-90)"
+                >
+                  <RotateCcw />
+                </button>
+                <button
+                  type="button"
+                  title="顺时针旋转 90°"
+                  aria-label="顺时针旋转 90 度"
+                  @click="turn(90)"
+                >
+                  <RotateCw />
+                </button>
+              </div>
+              <div class="mirrorActions" role="group" aria-label="镜像翻转">
+                <button
+                  type="button"
+                  :class="{ active: a.mirror.includes('x') }"
+                  :aria-pressed="a.mirror.includes('x')"
+                  @click="toggleMirror('x')"
+                >
+                  <FlipHorizontal2 />左右翻转
+                </button>
+                <button
+                  type="button"
+                  :class="{ active: a.mirror.includes('y') }"
+                  :aria-pressed="a.mirror.includes('y')"
+                  @click="toggleMirror('y')"
+                >
+                  <FlipVertical2 />上下翻转
+                </button>
+              </div>
+              <p>
+                顺时针为正，绕控件中心旋转。可分别或同时翻转左右、上下，适合图标、按钮和进度条。
+              </p>
+            </section>
+            <section v-if="canSignal(a.kind)" class="signalPanel">
+              <h3>
+                <span><Activity />信号</span>
+                <button
+                  type="button"
+                  class="signalHelpToggle"
+                  :aria-expanded="signalHelp"
+                  title="什么是实时信号？"
+                  @click="signalHelp = !signalHelp"
+                >
+                  <CircleHelp />{{ signalHelp ? "收起帮助" : "使用帮助" }}
+                </button>
+              </h3>
+              <label class="signalSwitch" :class="{ checked: a.signal }">
+                <input
+                  type="checkbox"
+                  :checked="!!a.signal"
+                  :disabled="a.locked"
+                  @change="toggleSignal"
+                />
+                <span>
+                  <strong>使用实时信号</strong>
+                  <small>由设备读数或时钟自动更新，无需手动填写数值</small>
+                </span>
+              </label>
+              <div v-if="signalHelp" class="signalHelp" role="note">
+                <strong>信号是设备提供的实时数据</strong>
+                <p>
+                  勾选后选择一种信号。进度条和圆弧会自动填充；文字与按钮可用
+                  <code>{value}</code> 插入百分比、<code>{name}</code>
+                  插入信号名。时间使用 <code>%H:%M:%S</code> 等格式。
+                </p>
+                <p>
+                  信号由固件读取并显示，每秒刷新一次。画布中的数值是示意预览，实机显示以设备当前状态为准。
+                </p>
+              </div>
+              <template v-if="a.signal">
+                <div class="signalSearch">
+                  <Search />
+                  <input
+                    v-model="signalSearch"
+                    type="search"
+                    placeholder="搜索名称、用途或关键词"
+                    aria-label="搜索信号"
+                    autocomplete="off"
+                  />
+                  <button
+                    v-if="signalSearch"
+                    type="button"
+                    title="清除搜索"
+                    aria-label="清除信号搜索"
+                    @click="clearSignalSearch"
+                  >
+                    <X />
+                  </button>
+                </div>
+                <div
+                  class="signalOptions"
+                  role="radiogroup"
+                  aria-label="选择实时信号"
+                >
+                  <label
+                    v-for="signal in availableSignals"
+                    :key="signal.id"
+                    class="signalOption"
+                    :class="{ selected: a.signal === signal.id }"
+                  >
+                    <input
+                      type="radio"
+                      name="layer-signal"
+                      :value="signal.id"
+                      :checked="a.signal === signal.id"
+                      @change="chooseSignal(signal.id)"
+                    />
+                    <span>
+                      <strong>
+                        {{ signal.name }}
+                        <small>{{ signal.group }}</small>
+                      </strong>
+                      <em>{{ signal.description }}</em>
+                    </span>
+                  </label>
+                </div>
+                <p v-if="!availableSignals.length" class="signalEmpty">
+                  没有匹配的信号。
+                  <button type="button" @click="clearSignalSearch">清除搜索</button>
+                </p>
+                <p v-else-if="signalSearch" class="signalCount">
+                  找到 {{ availableSignals.length }} 项信号
+                </p>
+              </template>
+            </section>
             <section>
               <h3>外观</h3>
               <template v-if="a.kind === 'label' || a.kind === 'button'">
-                <input v-model="a.text" maxlength="80" @focus="remember" />
-                <p v-if="a.kind === 'label'">时钟格式 %H:%M:%S</p>
+                <label v-if="a.signal" class="signalTemplate">
+                  {{ a.signal === "clock" ? "时间格式" : "文字模板" }}
+                  <input
+                    v-model="a.text"
+                    maxlength="80"
+                    :aria-invalid="!!signalError"
+                    @focus="remember"
+                  />
+                </label>
+                <input
+                  v-else
+                  v-model="a.text"
+                  aria-label="显示文字"
+                  maxlength="80"
+                  @focus="remember"
+                />
+                <p v-if="signalError" class="signalError" role="alert">
+                  <AlertCircle />{{ signalError }}
+                </p>
+                <p v-else-if="a.signal" class="signalHint">
+                  {{ signalTemplateHint(a.signal) }}
+                </p>
+                <p v-else-if="a.kind === 'label'">
+                  显示固定文字，不随时间变化。
+                </p>
                 <label
                   >字号<select v-model="a.font" @focus="remember">
                     <option v-for="f in fonts" :value="f">{{ f }}</option>
@@ -2316,12 +2627,19 @@ async function connect(com = "", ip = "") {
                 ><input v-model="a.text" maxlength="80" @focus="remember" />
                 <p>相对坐标，例如 2,2;30,20</p></template
               >
-              <label v-if="a.kind === 'bar' || a.kind === 'arc'"
+              <label
+                v-if="(a.kind === 'bar' || a.kind === 'arc') && !a.signal"
                 >进度<input
                   type="number"
                   :value="a.value"
                   @change="adjust('value', $event)"
               /></label>
+              <p
+                v-if="(a.kind === 'bar' || a.kind === 'arc') && a.signal"
+                class="signalHint"
+              >
+                {{ signalTemplateHint(a.signal) }}
+              </p>
               <label v-if="!['label', 'image'].includes(a.kind)"
                 >{{ ["arc", "line"].includes(a.kind) ? "线宽" : "圆角"
                 }}<input
@@ -2396,7 +2714,8 @@ async function connect(com = "", ip = "") {
       </div>
     </div>
     <Cast v-if="panel === '无线投屏'" :ip="shared.startsWith('Wi-Fi ') ? shared.slice(6) : ''" @network="navigate('网络与系统'); nextTick(() => network?.jump('connect'))" />
-    <Network :backup-status="backupStatus" :transferring="transfer" @backup="backupDevice" :port-name="shared" :wireless="shared.startsWith('Wi-Fi ')" :busy="busy" @wireless="connect('', $event)" @disconnect="connect()" ref="network" v-show="panel === '网络与系统'" :visible="panel === '网络与系统'"
+    <Storage :backup-status="backupStatus" :transferring="transfer" :busy="busy" :visible="panel === '备份与储存'" :connected="connected" :wifi-ip="shared.startsWith('Wi-Fi ') ? shared.slice(6) : ''" :wireless="shared.startsWith('Wi-Fi ')" :firmware="firmwareVersion" @backup="backupDevice" @network="navigate('网络与系统'); nextTick(() => network?.jump('connect'))" v-show="panel === '备份与储存'" />
+    <Network :transferring="transfer" :port-name="shared" :wireless="shared.startsWith('Wi-Fi ')" :busy="busy" @wireless="connect('', $event)" @disconnect="connect()" ref="network" v-show="panel === '网络与系统'" :visible="panel === '网络与系统'"
       :connected="connected" :send="send" @connect="requestConnection" />
     <div v-if="panel === '设备串口'" class="modal toolPage serialPage">
       <div class="portCard">
@@ -2668,7 +2987,7 @@ async function connect(com = "", ip = "") {
           <p v-if="!cardInfo.error">
             包含 config.txt 与 ui/web{{ id }}.txt。显示指令 su:{{
               id
-            }}，时钟刷新 ef:1,rtc。
+            }}。在控件属性中勾选「信号」可显示设备时间、CPU、内存或 Flash 等实时指标。
           </p>
           <button
             class="primary"

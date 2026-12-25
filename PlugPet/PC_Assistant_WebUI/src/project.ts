@@ -1,3 +1,11 @@
+import {
+  canSignal,
+  signalAllows,
+  signalById,
+  signalTemplateError,
+  type SignalId,
+} from "./signals.ts";
+
 export const kinds = [
   "label",
   "rect",
@@ -8,6 +16,8 @@ export const kinds = [
   "line",
 ] as const;
 export type Kind = (typeof kinds)[number];
+export const mirrors = ["", "x", "y", "xy"] as const;
+export type Mirror = (typeof mirrors)[number];
 export function validBinding(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -26,6 +36,9 @@ export type Layer = {
   bg: string;
   color: string;
   text: string;
+  signal?: SignalId;
+  rotate: number;
+  mirror: Mirror;
   font: number;
   radius: number;
   value: number;
@@ -64,6 +77,8 @@ export function make(kind: Kind, props: Partial<Layer> = {}): Layer {
     radius: kind === "line" ? 2 : kind === "arc" ? 8 : 10,
     ...(kind === "arc" ? { w: 96, h: 96 } : {}),
     value: 65,
+    rotate: 0,
+    mirror: "",
     hidden: false,
     locked: false,
     ...props,
@@ -97,6 +112,7 @@ export function example(): Project {
       make("label", {
         name: "时间",
         text: "%H:%M",
+        signal: "clock",
         x: 40,
         y: 154,
         w: 160,
@@ -106,6 +122,7 @@ export function example(): Project {
       make("label", {
         name: "日期",
         text: "%m / %d",
+        signal: "clock",
         x: 50,
         y: 198,
         w: 140,
@@ -128,6 +145,16 @@ export function validate(p: Project) {
   )
     throw Error("工程格式或图层数量不正确");
   for (const a of p.layers) {
+    if (a.rotate === undefined) a.rotate = 0;
+    if (a.mirror === undefined) a.mirror = "";
+    if (
+      a.kind === "label" &&
+      !a.signal &&
+      typeof a.text === "string" &&
+      /%[YmdHMS]/.test(a.text)
+    ) {
+      a.signal = "clock";
+    }
     if (
       a.kind === "image" &&
       (typeof a.text !== "string" ||
@@ -161,7 +188,12 @@ export function validate(p: Project) {
       typeof a.text !== "string" ||
       /[\r\n\0]/.test(a.text) ||
       new TextEncoder().encode(a.text).length > 80 ||
-      ![a.x, a.y, a.w, a.h, a.radius, a.value].every(Number.isInteger) ||
+      ![a.x, a.y, a.w, a.h, a.radius, a.value, a.rotate].every(
+        Number.isInteger,
+      ) ||
+      a.rotate < 0 ||
+      a.rotate > 359 ||
+      !mirrors.includes(a.mirror as Mirror) ||
       a.x < 0 ||
       a.y < 0 ||
       a.w < 1 ||
@@ -174,6 +206,15 @@ export function validate(p: Project) {
       a.value > 100
     )
       throw Error("图层属性无效或超出 240 × 240 画布");
+    if (a.signal !== undefined) {
+      const signal = signalById(a.signal);
+      if (!signal || !signalAllows(signal.id, a.kind))
+        throw Error("该控件类型不支持所选信号");
+      if (a.kind === "label" || a.kind === "button") {
+        const error = signalTemplateError(signal.id, a.kind, a.text);
+        if (error) throw Error(error);
+      }
+    }
   }
   return p;
 }
@@ -213,7 +254,6 @@ export function compile(p: Project) {
         align: "center",
         valign: "center",
       });
-      if (a.kind === "label" && /%[YmdHMS]/.test(a.text)) fields.rtc = 1;
     }
     if (a.kind === "bar" || a.kind === "arc")
       Object.assign(fields, {
@@ -222,7 +262,10 @@ export function compile(p: Project) {
         max: 100,
         value: a.value,
       });
+    if (a.signal) fields.signal = a.signal;
     if (a.bind) fields.bind = a.bind;
+    if (a.rotate) fields.rotate = a.rotate;
+    if (a.mirror) fields.mirror = a.mirror;
     blocks.push(
       "[" +
         a.kind +
@@ -271,6 +314,27 @@ export function importUI(text: string, name: string): Project {
       layer.bind = value;
       continue;
     }
+    if (key === "signal") {
+      if (!layer || !signalAllows(value, layer.kind) || layer.signal)
+        throw invalid();
+      layer.signal = value as SignalId;
+      continue;
+    }
+    if (key === "mirror") {
+      if (
+        !layer ||
+        !["x", "y", "xy"].includes(value)
+      )
+        throw invalid();
+      layer.mirror = value as Mirror;
+      continue;
+    }
+    if (key === "rtc") {
+      if (!layer || layer.kind !== "label" || layer.signal || value !== "1")
+        throw invalid();
+      layer.signal = "clock";
+      continue;
+    }
     if (key === "bg" || key === "color" || key === "ind") {
       if (!/^#?[0-9a-f]{6}$/i.test(value)) throw invalid();
       const color = "#" + value.replace(/^#/, "");
@@ -306,7 +370,7 @@ export function importUI(text: string, name: string): Project {
     } else if (key === "hidden" && /^[01]$/.test(value))
       layer.hidden = value === "1";
     else if (
-      ["x", "y", "w", "h", "font", "radius", "value"].includes(key) &&
+      ["x", "y", "w", "h", "font", "radius", "value", "rotate"].includes(key) &&
       /^\d+$/.test(value)
     ) {
       if (
@@ -318,7 +382,6 @@ export function importUI(text: string, name: string): Project {
       Object.assign(layer, { [key]: Number(value) });
     } else if (!(
       ((key === "align" || key === "valign") && value === "center") ||
-      (key === "rtc" && value === "1" && layer.kind === "label") ||
       (layer.kind === "line" && key === "rounded" && value === "1") ||
       (layer.kind === "arc" &&
         ((key === "start_angle" && value === "135") ||
