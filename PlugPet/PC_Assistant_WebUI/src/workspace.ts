@@ -30,6 +30,7 @@ export function parseConfig(text: string) {
       dir?: string;
       prefix?: string;
       start?: string;
+      frame_ms?: string;
     }[] = [];
   let section = "",
     start = -1,
@@ -81,9 +82,15 @@ export function parseConfig(text: string) {
         key === "frames" ||
         key === "dir" ||
         key === "prefix" ||
-        key === "start")
+        key === "start" ||
+        key === "frame_ms")
     )
-      resources[resources.length - 1][key] = value;
+      if (key === "frame_ms") {
+        const resource = resources[resources.length - 1];
+        resource.frame_ms = resource.frame_ms
+          ? resource.frame_ms + "," + value
+          : value;
+      } else resources[resources.length - 1][key] = value;
   });
   if (!known) throw Error("请选择 PlugPet config.txt");
   return {

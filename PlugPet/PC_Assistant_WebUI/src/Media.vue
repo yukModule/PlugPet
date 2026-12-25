@@ -11,7 +11,7 @@ import { channel } from "./bridge";
 import { storage, writeCardResource } from "./files";
 import JSZip from "jszip";
 import { Download, Play, Pause, FolderOpen } from "lucide-vue-next";
-import { espimg, planMedia, decodeEspimg } from "./media";
+import { espimg, planMedia, decodeEspimg, frameAt, gifFrameTimes } from "./media";
 const props = defineProps<{
   wifiIp: string;
   base: string;
@@ -26,6 +26,7 @@ const frames = shallowRef<ImageBitmap[]>([]),
   index = ref(0),
   playing = ref(false),
   busy = ref(false);
+const durations = shallowRef<number[]>([]);
 const mode = ref("动画"),
   label = ref("PlugPet"),
   size = ref(36),
@@ -42,6 +43,32 @@ const w = ref(240),
 const isText = computed(() => mode.value === "文字贴图"),
   anim = computed(() => mode.value === "动画");
 const count = computed(() => (anim.value ? frames.value.length : 1));
+const fixedInterval = computed(() =>
+  Math.min(60000, Math.max(10, Math.round(Number(ms.value) || 100))),
+);
+const hasVariableTiming = computed(
+  () =>
+    anim.value &&
+    durations.value.length === count.value &&
+    durations.value.length > 1 &&
+    durations.value.some((d) => d !== durations.value[0]),
+);
+const timeline = computed(() =>
+  hasVariableTiming.value
+    ? durations.value
+    : Array(count.value).fill(fixedInterval.value),
+);
+const timelineTotal = computed(() =>
+  timeline.value.reduce((sum, d) => sum + d, 0),
+);
+const timelineRange = computed(
+  () => Math.min(...timeline.value) + "–" + Math.max(...timeline.value),
+);
+const timelineLabel = computed(() =>
+  timelineTotal.value >= 1000
+    ? (timelineTotal.value / 1000).toFixed(3) + " 秒"
+    : timelineTotal.value + " ms",
+);
 const ready = computed(() =>
   isText.value ? !!label.value.trim() : !!frames.value.length,
 );
@@ -50,7 +77,20 @@ function clear() {
   playing.value = false;
   frames.value.forEach((f) => f.close());
   frames.value = [];
+  durations.value = [];
   index.value = 0;
+}
+function useFixedTiming() {
+  const average = fixedInterval.value;
+  durations.value = [];
+  ms.value = average;
+  index.value = 0;
+  status.value =
+    "已改用平均固定间隔 " +
+    average +
+    " ms；导出时只写入 t=" +
+    average +
+    "。";
 }
 onUnmounted(() => {
   clear();
@@ -72,15 +112,29 @@ function visibility() {
 }
 document.addEventListener("visibilitychange", visibility);
 onUnmounted(() => document.removeEventListener("visibilitychange", visibility));
-watchEffect((cleanup) => {
-  if (!visible.value || !playing.value || !props.active || count.value < 2)
-    return;
-  const timer = setInterval(
-    () => (index.value = (index.value + 1) % count.value),
-    Math.max(10, ms.value),
-  );
-  cleanup(() => clearInterval(timer));
-});
+watch(
+  [visible, playing, () => props.active, timeline],
+  (_now, _old, cleanup) => {
+    if (!visible.value || !playing.value || !props.active || count.value < 2)
+      return;
+    const seq = timeline.value;
+    if (seq.length !== count.value) return;
+    // 这里是 watch 回调，不会把动画推进中的 index 变化当依赖重启时间轴。
+    let offset = 0;
+    const start = index.value;
+    for (let i = 0; i < start && i < seq.length; i++) offset += seq[i];
+    const startedAt = performance.now() - offset;
+    let raf = 0;
+    const tick = (now: number) => {
+      const pos = frameAt(Math.max(0, now - startedAt), seq);
+      if (index.value !== pos.frame) index.value = pos.frame;
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    cleanup(() => cancelAnimationFrame(raf));
+  },
+  { immediate: true },
+);
 function center() {
   x.value = y.value = 0;
 }
@@ -122,6 +176,7 @@ watchEffect(() => {
 });
 function drag(e: PointerEvent) {
   if (busy.value || e.button !== 0) return;
+  playing.value = false;
   const c = canvas.value!,
     r = c.getBoundingClientRect(),
     ox = x.value,
@@ -164,6 +219,7 @@ async function load() {
   busy.value = true;
   playing.value = false;
   const next: ImageBitmap[] = [];
+  let frameDurations: number[] = [];
   let pixels = 0,
     interval = 100;
   function add(f: ImageBitmap) {
@@ -180,20 +236,27 @@ async function load() {
       const Decoder = (window as any).ImageDecoder;
       if (!Decoder)
         throw Error("当前环境无法解码 GIF，请用 Chrome 或 Edge 打开本机地址");
-      const decoder = new Decoder({
-        type: "image/gif",
-        data: await file.arrayBuffer(),
-      });
+      const gifBytes = new Uint8Array(await file.arrayBuffer());
+      const rawDurations = gifFrameTimes(gifBytes);
+      const decoder = new Decoder({ type: "image/gif", data: gifBytes });
       try {
         await decoder.tracks.ready;
         const total = decoder.tracks.selectedTrack.frameCount;
         if (total > 999) throw Error("固件每段动画最多 999 帧");
+        if (!total) throw Error("GIF 中没有帧");
         for (let i = 0; i < total; i++) {
           status.value = "解码 " + (i + 1) + " / " + total;
           const { image } = await decoder.decode({ frameIndex: i });
           try {
-            if (!i && image.duration)
-              interval = Math.max(10, Math.round(image.duration / 1000));
+            const previous = frameDurations[i - 1] ?? 100;
+            const sourceDuration =
+              rawDurations.length === total ? rawDurations[i] : undefined;
+            frameDurations.push(
+              sourceDuration ??
+                (image.duration > 0
+                  ? Math.min(60000, Math.max(10, Math.round(image.duration / 1000)))
+                  : previous),
+            );
             add(await createImageBitmap(image));
           } finally {
             image.close();
@@ -214,6 +277,13 @@ async function load() {
     if (!next.length) throw Error("未读取到有效帧");
     clear();
     frames.value = next;
+    if (anim.value && frameDurations.length === next.length) {
+      const varying = frameDurations.some((d) => d !== frameDurations[0]);
+      durations.value = varying ? frameDurations : [];
+      interval = Math.round(
+        frameDurations.reduce((sum, d) => sum + d, 0) / frameDurations.length,
+      );
+    } else durations.value = [];
     ms.value = interval;
     name.value =
       file.name
@@ -228,7 +298,11 @@ async function load() {
       next[0].width +
       " × " +
       next[0].height +
-      " px · 拖动画面调整位置";
+      " px · " +
+      (hasVariableTiming.value
+        ? "已保留原素材的逐帧时序"
+        : "每帧 " + interval + " ms") +
+      " · 拖动画面调整位置";
   } catch (e) {
     next.forEach((f) => f.close());
     status.value = String(e);
@@ -256,6 +330,9 @@ async function save(target: "zip" | "card" | "wifi") {
       h.value,
       count.value,
       ms.value,
+      anim.value && durations.value.length === count.value
+        ? durations.value
+        : undefined,
     );
     if (
       ![x.value, y.value].every(Number.isInteger) ||
@@ -354,6 +431,7 @@ async function save(target: "zip" | "card" | "wifi") {
           min="0"
           :max="Math.max(0, count - 1)"
           v-model.number="index"
+          @input="playing = false"
           :disabled="count < 2"
         />
         {{ count ? index + 1 : 0 }} / {{ count }}
@@ -414,9 +492,19 @@ async function save(target: "zip" | "card" | "wifi") {
           >宽<input type="number" min="1" max="240" v-model.number="w" /></label
         ><label
           >高<input type="number" min="1" max="240" v-model.number="h" /></label
-        ><label v-if="anim"
-          >间隔 ms<input type="number" min="10" v-model.number="ms"
+        ><label v-if="anim && !hasVariableTiming"
+          >间隔 ms<input type="number" min="10" max="60000" v-model.number="ms"
         /></label>
+      </div>
+      <div v-if="hasVariableTiming" class="timeline" role="note">
+        <div class="line">
+          <strong>原素材时序</strong>
+          <span>{{ count }} 帧 · 总计 {{ timelineLabel }} · 每帧 {{ timelineRange }} ms</span>
+          <button class="outline" @click="useFixedTiming">改用固定间隔</button>
+        </div>
+        <small
+          >按累计时长显示每一帧；输出保留逐帧时长。设备帧率较低时会跳帧追赶，不会把动画整体放慢。</small
+        >
       </div>
       <div class="line">
         <label>X<input type="number" v-model.number="x" /></label
@@ -511,5 +599,15 @@ small {
 }
 .warn {
   color: #ab4312;
+}
+.timeline {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--wash);
+}
+.timeline small {
+  display: block;
+  margin-top: 6px;
 }
 </style>
