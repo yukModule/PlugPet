@@ -20,9 +20,12 @@ release/
   ESP_Firmware/
     firmware.bin        正式应用，供 OTA 和 USB 烧录使用
     TF_GPIO.md          空卡座测试说明
-  PC_Monitor/           插件宿主（托盘常驻）、配置和五个 DLL
+   PC_Monitor/           插件宿主（托盘常驻）、配置和五个 DLL
   sdcard/               工具读写的工作副本（config.txt + anim/img/ui/fonts/sys）
 ```
+启动 `release\PC_Monitor\PC_Monitor.exe` 后，右键 PlugPet 托盘图标可以统一控制
+WebUI、选择 WebUI 端口并打开 `PlugPetFlash.exe`。端口会保存在 `webui.port`；
+也可以继续使用 `Start_WebUI.bat` 启动 WebUI。
 
 运行根目录的 `build_release.bat` 可重新构建。传入输出目录可生成独立的发布副本，
 例如 `build_release.bat "D:\PlugPet 发布"`。已有的监控配置、插件配置和 `sdcard`

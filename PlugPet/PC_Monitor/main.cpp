@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <fstream>
 
 #include "def.h"
 #include "plugin_host.h"
@@ -21,6 +23,11 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuReload = 0x4D01;
 constexpr UINT kMenuStartup = 0x4D03;
 constexpr UINT kMenuExit = 0x4D02;
+constexpr UINT kMenuWebStart = 0x4D10;
+constexpr UINT kMenuWebStop = 0x4D11;
+constexpr UINT kMenuWebOpen = 0x4D12;
+constexpr UINT kMenuFlash = 0x4D13;
+constexpr UINT kMenuWebPortBase = 0x4D20;
 constexpr wchar_t kTrayClass[] = L"PlugPetMonitorTrayWindow";
 
 // 托盘模式下的日志窗口。真实控制台在点击 X 时无法阻止 Windows 终止
@@ -37,6 +44,7 @@ HICON g_tray_icon = nullptr;
 NOTIFYICONDATAW g_tray_nid = {};
 bool g_tray_icon_added = false;
 UINT g_taskbar_created_msg = 0;
+int g_webui_port = 8765;
 
 HWND g_log_hwnd = nullptr;
 HWND g_log_edit = nullptr;
@@ -622,6 +630,124 @@ void set_startup(HWND owner, const std::wstring &command, bool enable)
     }
 }
 
+std::wstring module_path()
+{
+    wchar_t path[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    return n && n < ARRAYSIZE(path) ? std::wstring(path, n) : std::wstring();
+}
+
+std::wstring release_root()
+{
+    std::wstring path = module_path();
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    path.resize(slash); // PC_Monitor/
+    const size_t parent = path.find_last_of(L"\\/");
+    if (parent == std::wstring::npos) return {};
+    path.resize(parent);
+    return path;
+}
+
+std::wstring webui_config_path()
+{
+    const std::wstring root = release_root();
+    return root.empty() ? std::wstring() : root + L"\\webui.port";
+}
+
+std::string narrow_path(const std::wstring &path)
+{
+    if (path.empty()) return {};
+    int size = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0,
+                                   nullptr, nullptr);
+    if (size <= 1) return {};
+    std::string result(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, result.data(), size,
+                        nullptr, nullptr);
+    result.resize(static_cast<size_t>(size - 1));
+    return result;
+}
+
+int load_webui_port()
+{
+    std::ifstream file(narrow_path(webui_config_path()));
+    int port = 8765;
+    if (file) file >> port;
+    return port >= 1024 && port <= 65535 ? port : 8765;
+}
+
+void save_webui_port(int port)
+{
+    std::ofstream file(narrow_path(webui_config_path()), std::ios::trunc);
+    if (file) file << port << "\n";
+}
+
+bool launch_process(const std::wstring &exe, const std::wstring &arguments)
+{
+    if (exe.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+    std::wstring command = L"\"" + exe + L"\" " + arguments;
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    const std::wstring directory = release_root();
+    const BOOL ok = CreateProcessW(exe.c_str(), buffer.data(), nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW, nullptr,
+                                   directory.empty() ? nullptr : directory.c_str(),
+                                   &startup, &process);
+    if (ok) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    return ok != FALSE;
+}
+
+void webui_start()
+{
+    const std::wstring root = release_root();
+    if (!root.empty())
+        launch_process(root + L"\\PlugPetWeb.exe",
+                       L"--port " + std::to_wstring(g_webui_port) +
+                       L" --host 0.0.0.0");
+}
+
+void webui_stop()
+{
+    const std::wstring root = release_root();
+    if (!root.empty())
+        launch_process(root + L"\\PlugPetWeb.exe",
+                       L"--stop --port " + std::to_wstring(g_webui_port));
+}
+
+void webui_open()
+{
+    const std::wstring url = L"http://127.0.0.1:" +
+                             std::to_wstring(g_webui_port) + L"/";
+    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+HMENU webui_menu()
+{
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return nullptr;
+    AppendMenuW(menu, MF_STRING, kMenuWebStart, L"启动 WebUI");
+    AppendMenuW(menu, MF_STRING, kMenuWebStop, L"关闭 WebUI");
+    AppendMenuW(menu, MF_STRING, kMenuWebOpen, L"打开 WebUI");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    HMENU ports = CreatePopupMenu();
+    if (ports) {
+        const int choices[] = {8765, 8080, 9000};
+        for (int i = 0; i < 3; ++i)
+            AppendMenuW(ports, MF_STRING | (g_webui_port == choices[i] ? MF_CHECKED : 0),
+                        kMenuWebPortBase + i,
+                        std::to_wstring(choices[i]).c_str());
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(ports), L"端口");
+    }
+    return menu;
+}
+
 void show_tray_menu(HWND hwnd)
 {
     POINT pt;
@@ -630,7 +756,12 @@ void show_tray_menu(HWND hwnd)
     if (menu == nullptr) {
         return;
     }
-    AppendMenuW(menu, MF_STRING, kMenuReload, L"重载");
+    g_webui_port = load_webui_port();
+    HMENU web = webui_menu();
+    if (web) AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(web), L"WebUI");
+    AppendMenuW(menu, MF_STRING, kMenuFlash, L"打开烧录工具");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuReload, L"重载 Monitor");
     const auto command = startup_command();
     const bool enabled = startup_enabled(command);
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : MF_UNCHECKED),
@@ -644,7 +775,24 @@ void show_tray_menu(HWND hwnd)
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
 
-    if (cmd == kMenuReload) {
+    if (cmd == kMenuWebStart) {
+        webui_start();
+    } else if (cmd == kMenuWebStop) {
+        webui_stop();
+    } else if (cmd == kMenuWebOpen) {
+        webui_open();
+    } else if (cmd == kMenuFlash) {
+        const std::wstring root = release_root();
+        if (!root.empty())
+            ShellExecuteW(hwnd, L"open", (root + L"\\PlugPetFlash.exe").c_str(),
+                          nullptr, root.c_str(), SW_SHOWNORMAL);
+    } else if (cmd >= kMenuWebPortBase && cmd < kMenuWebPortBase + 3) {
+        const int choices[] = {8765, 8080, 9000};
+        webui_stop();
+        g_webui_port = choices[cmd - kMenuWebPortBase];
+        save_webui_port(g_webui_port);
+        webui_start();
+    } else if (cmd == kMenuReload) {
         plugin_host_reload();
     } else if (cmd == kMenuStartup) {
         set_startup(hwnd, command, !enabled);
