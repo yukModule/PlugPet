@@ -44,6 +44,8 @@ temp/
 CLAUDE.md
 AGENT.md
 Task
+AGENTS.md
+
 # ---------- IDE 配置（含本机绝对路径）----------
 .vscode/
 
@@ -55,3 +57,6 @@ utils/.dl_sd_manifest.txt
 
 # Windows user-bound Monitor pairing
 **/wireless.dat*
+
+/release/PlugPet.ini
+/release/webui.port

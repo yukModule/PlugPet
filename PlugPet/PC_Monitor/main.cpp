@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <fstream>
 
 #include "def.h"
 #include "plugin_host.h"
@@ -37,6 +39,7 @@ HICON g_tray_icon = nullptr;
 NOTIFYICONDATAW g_tray_nid = {};
 bool g_tray_icon_added = false;
 UINT g_taskbar_created_msg = 0;
+
 
 HWND g_log_hwnd = nullptr;
 HWND g_log_edit = nullptr;
@@ -558,6 +561,7 @@ void tray_fill_nid()
 
 bool tray_add_icon()
 {
+    if (!g_tray_nid.hWnd || FindWindowW(L"PlugPetControlCenter", nullptr)) return true;
     if (g_tray_icon_added) {
         return true;
     }
@@ -630,7 +634,7 @@ void show_tray_menu(HWND hwnd)
     if (menu == nullptr) {
         return;
     }
-    AppendMenuW(menu, MF_STRING, kMenuReload, L"重载");
+    AppendMenuW(menu, MF_STRING, kMenuReload, L"重载 Monitor");
     const auto command = startup_command();
     const bool enabled = startup_enabled(command);
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : MF_UNCHECKED),
@@ -655,6 +659,11 @@ void show_tray_menu(HWND hwnd)
 
 LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (msg == WM_APP + 10) {
+        if (FindWindowW(L"PlugPetControlCenter", nullptr)) tray_remove();
+        else tray_add_icon();
+        return 0;
+    }
     if (msg == kTrayMessage) {
         switch (LOWORD(lParam)) {
         case WM_RBUTTONUP:
@@ -1148,7 +1157,7 @@ int main(int argc, char **argv)
     // 无参数启动时按 config.json 顶层的 hidden_start 决定是否全隐藏运行。
     bool hidden_start = false;
     if (argc == 1) {
-        hidden_start = plugin_host_config_hidden_start();
+        hidden_start = !FindWindowW(L"PlugPetControlCenter", nullptr) && plugin_host_config_hidden_start();
     }
     return run_resident(console_mode, hidden_start);
 }
