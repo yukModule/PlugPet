@@ -50,6 +50,9 @@ set "STEP=Publish plugins"
 call :plugins publish
 if not "%ERRORLEVEL%"=="0" goto fail
 
+set "STEP=Build PlugPet tray"
+call "%SRC%\PC_Tray\build.bat" "%OUT%"
+if errorlevel 1 goto fail
 set "STEP=Publish PC_Monitor"
 call :copy_file "%SRC%\PC_Monitor\PC_Monitor.exe" "%MON%\PC_Monitor.exe"
 if not "%ERRORLEVEL%"=="0" goto fail

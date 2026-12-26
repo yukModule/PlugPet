@@ -566,9 +566,20 @@ class Host {
         }
     }
     static int Listen(HttpListener server,System.Threading.EventWaitHandle stop,byte[] page,string host,int port) {
+        // A per-process endpoint for the native tray. Never expose a control URL.
+        string name="Local\\PlugPet.WebUI."+Process.GetCurrentProcess().Id;
+        using(var close=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name+".stop"))
+        using(var map=System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(name,16))
+        using(var state=map.CreateViewAccessor()) {
+            state.Write(4,host=="0.0.0.0"?1:0);
+            state.Write(0,port);
+            return ServeLoop(server,stop,page,host,port,close);
+        }
+    }
+    static int ServeLoop(HttpListener server,System.Threading.EventWaitHandle stop,byte[] page,string host,int port,System.Threading.EventWaitHandle close) {
         Console.WriteLine("PlugPet WebUI: "+origin+"/");
         Console.WriteLine("Keep this window open. Press Enter here or close this window to stop WebUI.");
-        bool interactive=Environment.UserInteractive && !Console.IsInputRedirected;
+        bool interactive=Environment.GetEnvironmentVariable("PLUGPET_TRAY")!="1" && Environment.UserInteractive && !Console.IsInputRedirected;
         if(host=="0.0.0.0") foreach(var ip in Dns.GetHostAddresses(Dns.GetHostName()))
             if(ip.AddressFamily==AddressFamily.InterNetwork)Console.WriteLine("LAN editor: http://"+ip+":"+port+"/");
         if(String.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBUI_NO_BROWSER")))
@@ -579,10 +590,10 @@ class Host {
             while(!task.Wait(500)) {
                 CheckPage();
                 if(interactive && Console.KeyAvailable && Console.ReadKey(true).Key==ConsoleKey.Enter) return 0;
-                if(stop.WaitOne(0)) return 0;
+                if(stop.WaitOne(0) || (close.WaitOne(0) && SafeToReplace() && requested==null && (download==null || download.IsCompleted))) return 0;
                 if(lease!=null && (DateTime.UtcNow-last).TotalSeconds>90) Close();
             }
-            if(stop.WaitOne(0)) return 0;
+            if(stop.WaitOne(0) || (close.WaitOne(0) && SafeToReplace() && requested==null && (download==null || download.IsCompleted))) return 0;
             try {Serve(task.Result,page);} catch(HttpListenerException) {} catch(IOException) {}
         }
         return 0;
