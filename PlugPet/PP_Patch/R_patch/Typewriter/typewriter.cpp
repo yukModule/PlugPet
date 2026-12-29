@@ -15,12 +15,11 @@ struct Row {
 struct Window {
     Row rows[3];
     int current;
-    bool resize, dirty[3], scroll, playing, panel, labels[3];
+    bool resize, dirty[3], scroll, panel, labels[3];
 };
 Window view;
 const plugin_host_api *host;
 bool enabled;
-int animation = 7;
 struct Style {
     unsigned text, background, border;
     int opacity;
@@ -90,8 +89,6 @@ bool color(const char *json, const char *key, unsigned fallback, unsigned &out)
 int configure(const char *json)
 {
     long size = parameter(json, "\"font\"", 14);
-    long anim = parameter(json, "\"anim\"", 7);
-    if (anim < 0 || anim > 15) return 1;
     const Font *next = nullptr;
     for (const Font &candidate : fonts)
         if (candidate.size == size) next = &candidate;
@@ -107,10 +104,6 @@ int configure(const char *json)
         style.border != nextStyle.border || style.opacity != nextStyle.opacity) {
         style = nextStyle;
         view.resize = true;
-    }
-    if (animation != anim) {
-        animation = static_cast<int>(anim);
-        view.playing = false;
     }
     if (font == next) return 0;
     font = next;
@@ -167,12 +160,6 @@ void tick(uint64_t)
     if (!host->is_connected(host->ctx)) {
         view = {};
         return;
-    }
-    if (!view.playing) {
-        char cmd[48];
-        snprintf(cmd, sizeof(cmd), "sa:%d,0,0,,0,,,0,0", animation);
-        view.playing = send(cmd);
-        if (!view.playing) return;
     }
     const int pitch = font->height + 2;
     if (!view.panel || view.resize) {
@@ -231,15 +218,14 @@ void disable()
             send(cmd);
         }
         if (view.panel) send("ml:k,28");
-        if (view.playing) send("sa:0");
     }
     view = {};
 }
 
-const plugin_port_desc inputs[] = {{"typing", "打字", "在指定动画上方显示最近三行按键"}};
+const plugin_port_desc inputs[] = {{"typing", "打字", "在屏幕顶部显示最近三行按键"}};
 const plugin_manifest manifest = {"打字机", "显示英文按键，支持空格、回车和退格", "R", 1, inputs, 0, nullptr};
 const plugin_api api = {
-    PLUGIN_API_VERSION, "typewriter", "1.2.0", 40,
+    PLUGIN_API_VERSION, "typewriter", "1.3.0", 40,
     init, disable, enable, disable, on_key, tick, nullptr, configure, &manifest
 };
 }

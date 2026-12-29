@@ -16,7 +16,7 @@ Win32 托盘程序：全局键盘监听 + 串口绑定 + **M/R 插件宿主**。
 回归测试可在仓库根目录运行 `gcc shared/serial_bus_test.c -o bus-test.exe` 后执行测试程序。它使用 Windows 双进程和本地字节管道，覆盖两种启动顺序、分段写入、接收广播和关闭后的通信。真实 USB 驱动行为需另行实测。
 
 - **M（监控型）**：每隔 `analysis_interval_ms`（默认 5s）在独立线程中
-  **并行**分析用户行为，报告 `typing` / `browsing` / `game` / `watching`
+  **并行**分析用户行为，报告 `typing` / `watching`
   的概率；
 - **R（执行型）**：宿主取概率最高（≥ `min_probability`）的模式，启用
   `bindings` 绑定的 R 插件；然后进入该 M 插件的 `cooldown_ms`（默认 10s）
@@ -40,7 +40,7 @@ PP_Monitor/
 ```
 
 开发时各插件配置放在插件源码目录（与 DLL 同目录），例如
-`../PP_Patch/M_patch/Activity Monitor/activity_config.json`。
+`../PP_Patch/M_patch/Type Monitor/type_config.json`。
 
 ## 分析/切换时序
 
@@ -118,7 +118,7 @@ build_release.bat           :: 装配助手、宿主和 6 个插件到 release\
   "analysis_interval_ms": 5000,
   "min_probability": 50,
   "monitors": [
-    { "name": "activity", "dll": "M_patch\\activity\\m_activity.dll",
+    { "name": "type", "dll": "M_patch\\type\\m_type.dll",
       "enabled": true, "cooldown_ms": 10000, "config": {} },
     { "name": "watching", "dll": "M_patch\\watching\\m_watching.dll",
       "enabled": true, "cooldown_ms": 10000, "config": {} }
@@ -132,14 +132,14 @@ build_release.bat           :: 装配助手、宿主和 6 个插件到 release\
   "bindings": {
     "typing":   [ "letter_rain" ],
     "watching": [ "coin_rain" ],
-    "browsing": [], "game": [], "always": []
+    "always": []
   },
   "links": [
-    { "monitor": "activity", "mode": "typing",   "exec": "letter_rain" },
+    { "monitor": "type", "mode": "typing",   "exec": "letter_rain" },
     { "monitor": "watching", "mode": "watching", "exec": "coin_rain" }
   ],
   "behaviors": {
-    "activity": [
+    "type": [
       { "type": "serial", "cmd": "cn:esp" },
       { "type": "wait_serial", "match": "bk:esp", "timeout_ms": 2000 },
       { "type": "delay", "ms": 100 }
@@ -204,7 +204,7 @@ v4 在 `plugin_api` 末尾增加 `manifest`（`display_name` / `description` /
 每个插件一个目录，配置与 DLL 放在一起：
 
 ```
-M_patch/activity/activity_config.json
+M_patch/type/type_config.json
 M_patch/watching/watching_config.json
 R_patch/letter_rain/letter_rain_config.json
 R_patch/coin_rain/coin_rain_config.json
@@ -256,6 +256,5 @@ R_patch/coin_rain/coin_rain_config.json
 
 - **中文输入法**：低级键盘钩子只看到物理按键，拼音字母会被当作打字；
 - **管理员窗口**：普通权限收不到管理员程序窗口的按键；
-- 全屏游戏若未配置 `game_exe`，可能被 Watching 的通用全屏概率 60 命中；
-  建议在 `activity_config.json` 配置游戏 exe（game_prob 95）；
+- 浏览器及其它非播放器窗口需全屏且与正在播放的 Windows 媒体会话匹配。支持副屏。站点未提供媒体会话或标题不匹配时可能漏判。
 - 控制台会显示输入内容（包括密码），用完关闭。

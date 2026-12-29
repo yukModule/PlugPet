@@ -15,13 +15,14 @@ int main()
     host.is_connected = [](void*) -> int { return connected; };
     host.send_line = [](void*, const char *s) {
         assert(strlen(s) <= 190 && !strpbrk(s, "\r\n"));
+        assert(!strncmp(s, "ml:c,", 5) || !strncmp(s, "ml:k,", 5));
         commands.emplace_back(s);
         return 1;
     };
     const auto *api = plugin_get_api();
     assert(!strcmp(api->manifest->inputs[0].id, "typing"));
     assert(!api->init(&host, "{}") && !api->enable());
-    assert(commands.front() == "sa:7,0,0,,0,,,0,0");
+    assert(commands.size() == 4 && commands.front().find("ml:c,28,rect,") == 0);
     auto type = [&](const char *s) {
         commands.clear();
         for (; *s; ++s) {
@@ -63,13 +64,13 @@ int main()
     api->on_tick(1500);
     connected = true;
     type("");
-    assert(has("sa:7") && !has("WWW"));
+    assert(has("ml:c,28,rect,") && !has("WWW"));
     type("a,b;c(d)");
     assert(has("a.b:c[d]|"));
     type("\rWWWWWWWWWWWWW");
     assert(!api->reconfigure("{\"font\":32}"));
     type("");
-    assert(has("font=32,") && has("h=117,") && !has("sa:7"));
+    assert(has("font=32,") && has("h=117,"));
     assert(has("WWWWW\"") && has("\"WWW|\""));
     assert(api->reconfigure("{\"font\":19}") != 0);
     type("\rZ");
@@ -81,13 +82,13 @@ int main()
         assert(has(("font=" + std::to_string(size) + ",").c_str()));
         assert(has("\"Z|\""));
     }
-    assert(api->reconfigure("{\"anim\":16}") != 0);
+    // Old parameter files may still include anim. Editing it must have no effect.
     assert(!api->reconfigure("{\"anim\":3,\"font\":32}"));
     type("");
-    assert(has("sa:3,0,0,,0,,,0,0"));
+    assert(commands.empty());
     assert(!api->reconfigure("{\"font\":14,\"anim\":7}"));
     type("");
-    assert(has("sa:7,0,0,,0,,,0,0") && has("font=14,") && has("\"Z|\""));
+    assert(has("font=14,") && has("\"Z|\""));
     assert(!api->reconfigure(R"({"text_color":"#abcdef","background_color":"#0102ff","border_color":"#ff0100","background_opacity":0})"));
     type("");
     assert(has("bg=0102FF,bg_opa=0,border=FF0100,border_w=1"));
@@ -103,5 +104,5 @@ int main()
     commands.clear();
     api->disable();
     api->shutdown();
-    assert(commands.size() == 5 && has("ml:k,28") && has("ml:k,31") && has("sa:0"));
+    assert(commands.size() == 4 && has("ml:k,28") && has("ml:k,31"));
 }

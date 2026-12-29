@@ -286,7 +286,7 @@ DWORD WINAPI log_reader_proc(LPVOID)
 
         wchar_t *heap = new wchar_t[out.size() + 1];
         memcpy(heap, out.c_str(), (out.size() + 1) * sizeof(wchar_t));
-        if (!PostMessageW(g_log_hwnd, kLogAppendMessage, 0,
+        if (!PostMessageW(g_log_hwnd ? g_log_hwnd : g_tray_hwnd, kLogAppendMessage, 0,
                           reinterpret_cast<LPARAM>(heap))) {
             delete[] heap;
         }
@@ -657,8 +657,42 @@ void show_tray_menu(HWND hwnd)
     }
 }
 
+// Host.cs creates a short-lived mapping for each local terminal request.
+// Read both log buffers on their owning UI thread without showing the window.
+bool terminal_snapshot(WPARAM nonce)
+{
+    wchar_t name[64];
+    swprintf(name, ARRAYSIZE(name), L"Local\\PlugPetTerminal-%llu", (unsigned long long)nonce);
+    HANDLE file = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+    if (!file) return false;
+    struct Snapshot {
+        MonitorScores scores;
+        wchar_t log[16384];
+    };
+    static_assert(sizeof(Snapshot) == 16 * 68 + 32768);
+    auto *out = static_cast<Snapshot *>(MapViewOfFile(file, FILE_MAP_WRITE, 0, 0, sizeof(Snapshot)));
+    CloseHandle(file);
+    if (!out) return false;
+    out->scores = plugin_host_scores();
+    std::wstring text;
+    if (g_log_edit && g_hidden_log.size() < ARRAYSIZE(out->log)) {
+        text.resize(GetWindowTextLengthW(g_log_edit) + 1);
+        int count = GetWindowTextW(g_log_edit, &text[0], (int)text.size());
+        text.resize(count);
+    }
+    text += g_hidden_log;
+    if (!g_log_ready) text = L"当前 Monitor 未捕获日志，请使用托盘模式启动。";
+    if (text.size() >= ARRAYSIZE(out->log))
+        text.erase(0, text.size() - ARRAYSIZE(out->log) + 1);
+    memcpy(out->log, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+    UnmapViewOfFile(out);
+    return true;
+}
+
 LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (msg == WM_APP + 11) return terminal_snapshot(wParam);
+    if (msg == kLogAppendMessage) return log_wnd_proc(hwnd, msg, wParam, lParam);
     if (msg == WM_APP + 10) {
         if (FindWindowW(L"PlugPetControlCenter", nullptr)) tray_remove();
         else tray_add_icon();
@@ -1057,6 +1091,7 @@ int run_resident(bool console_mode, bool hidden_start)
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
     }
 
+    if (hidden_ui) log_start_capture();
     print_banner(!console_mode, hidden_ui);
 
     if (!esp32_serial_connect()) {

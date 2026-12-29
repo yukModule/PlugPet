@@ -89,7 +89,7 @@ popd
 exit /b 0
 
 :plugins
-call :plugin "%~1" "M_patch\Activity Monitor" "M_patch\activity" m_activity.dll activity_config.json
+call :plugin "%~1" "M_patch\Type Monitor" "M_patch\type" m_type.dll type_config.json
 if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
 call :plugin "%~1" "M_patch\Watching Monitor" "M_patch\watching" m_watching.dll watching_config.json
 if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%

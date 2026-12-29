@@ -145,7 +145,7 @@ sealed class DesktopInstall {
     internal static readonly string[] Files={
         "PlugPet.exe","PlugPetBus.dll","PlugPetFlash.exe",
         "PP_Monitor/PP_Monitor.exe",
-        "PP_Monitor/M_patch/activity/m_activity.dll",
+        "PP_Monitor/M_patch/type/m_type.dll",
         "PP_Monitor/M_patch/watching/m_watching.dll",
         "PP_Monitor/R_patch/coin_rain/coin_rain.dll",
         "PP_Monitor/R_patch/letter_rain/letter_rain.dll",

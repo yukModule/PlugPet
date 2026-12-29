@@ -56,3 +56,6 @@ utils/.dl_sd_manifest.txt
 /release/PlugPet.ini
 /release/webui.port
 /release/.plugpet-update/
+
+# WebUI creates local rollback copies when Monitor settings are saved.
+/release/PP_Monitor/**/*.webui.bak

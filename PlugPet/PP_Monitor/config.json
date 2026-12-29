@@ -5,8 +5,8 @@
   "min_probability": 50,
   "monitors": [
     {
-      "name": "activity",
-      "dll": "..\\PP_Patch\\M_patch\\Activity Monitor\\m_activity.dll",
+      "name": "type",
+      "dll": "..\\PP_Patch\\M_patch\\Type Monitor\\m_type.dll",
       "enabled": true,
       "cooldown_ms": 10000,
       "config": {}
@@ -47,9 +47,17 @@
   ],
   "bindings": {
     "typing": [ "typewriter" ],
-    "browsing": [],
-    "game": [],
     "watching": [ "coin_rain" ],
     "always": []
+  },
+  "links": [
+    { "monitor": "type", "mode": "typing", "exec": "typewriter" },
+    { "monitor": "watching", "mode": "watching", "exec": "coin_rain" }
+  ],
+  "behaviors": {
+    "type": [ { "type": "serial", "cmd": "sa:7,0,0,,0,,,0,0" } ]
+  },
+  "exitBehaviors": {
+    "type": [ { "type": "serial", "cmd": "sa:0" } ]
   }
 }

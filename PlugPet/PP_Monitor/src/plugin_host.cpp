@@ -131,6 +131,16 @@ struct LoadedPlugin {
 
 LoadedPlugin s_loaded[kMaxPlugins];
 int s_loaded_count = 0;
+SRWLOCK s_scores_lock = SRWLOCK_INIT;
+MonitorScores s_scores{};
+static_assert(kMaxPlugins <= ARRAYSIZE(s_scores.items) && kNameMax <= sizeof(s_scores.items[0].name));
+
+void publish_scores(const MonitorScores &scores)
+{
+    AcquireSRWLockExclusive(&s_scores_lock);
+    s_scores = scores;
+    ReleaseSRWLockExclusive(&s_scores_lock);
+}
 
 ModeBinding s_bindings[kMaxModes];
 int s_binding_count = 0;
@@ -662,7 +672,11 @@ int host_get_foreground(void *ctx, plugin_foreground *out)
     }
     memset(out, 0, sizeof(*out));
 
-    /* 自检不依赖当前桌面窗口，避免用户前台是浏览器时误报 browsing */
+    /* 自检和观影演示模拟全屏播放器，不依赖用户桌面或实际 GPU 活动。 */
+    if ((s_test_mode && s_test_fullscreen) || (!s_test_mode && s_demo_fullscreen)) {
+        snprintf(out->exe, sizeof(out->exe), "vlc.exe");
+        return 1;
+    }
     if (s_test_mode) {
         return 0;
     }
@@ -1435,6 +1449,7 @@ void unload_plugins_locked()
         }
         memset(&lp, 0, sizeof(lp));
     }
+    publish_scores({});
     s_loaded_count = 0;
     s_binding_count = 0;
     s_link_count = 0;
@@ -1735,12 +1750,17 @@ void run_analysis_cycle(uint64_t now)
         }
     }
 
+    MonitorScores scores{};
     int best_prob = -1;
     int best_idx = -1;
     char best_mode[kModeLen] = "";
     for (int j = 0; j < n; j++) {
         const LoadedPlugin &lp = s_loaded[idxs[j]];
+        auto &score = scores.items[j];
+        snprintf(score.name, sizeof(score.name), "%s", lp.name);
         for (int k = 0; k < lp.analysis_count; k++) {
+            if (lp.analysis[k].prob > score.probability)
+                score.probability = lp.analysis[k].prob;
             /* 有 links 时只用该 M 箭头连接的模式参与竞争，避免未连接
              * 的行为（例如浏览）抢占并进入冷却。 */
             if (s_use_links &&
@@ -1758,6 +1778,7 @@ void run_analysis_cycle(uint64_t now)
 
     EnterCriticalSection(&s_plugin_lock);
 
+    publish_scores(scores);
     if (best_prob >= s_min_probability && best_idx >= 0) {
         bool changed = !ieq(best_mode, s_active_mode) ||
                        best_idx != s_active_monitor;
@@ -1952,6 +1973,14 @@ DWORD WINAPI service_proc(LPVOID param)
 }
 
 } // namespace
+
+MonitorScores plugin_host_scores()
+{
+    AcquireSRWLockShared(&s_scores_lock);
+    auto scores = s_scores;
+    ReleaseSRWLockShared(&s_scores_lock);
+    return scores;
+}
 
 /* ==================== 对外接口 ==================== */
 

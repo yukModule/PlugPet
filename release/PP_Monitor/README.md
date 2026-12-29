@@ -11,9 +11,9 @@ release/PP_Monitor/
   PP_Monitor.exe
   config.json                       分析周期/冷却/模式绑定
   M_patch/
-    activity/
-      m_activity.dll                打字/浏览/游戏/观影概率
-      activity_config.json
+    type/
+      m_type.dll                打字监控
+      type_config.json
     watching/
       m_watching.dll                全屏播放识别
       watching_config.json
@@ -50,21 +50,21 @@ PP_Monitor.exe --demo-watch     :: 真机联调：强制全屏观影 → 金币�
 ## 行为
 
 - 每 `analysis_interval_ms`（5s）所有 M 插件并行分析一次：
-  - `activity` 报告 typing / browsing / game / watching 的概率；
-  - `watching` 检查前台是否全屏，报告 watching 概率。
+  - `type` 仅报告 typing 概率；
+  - `watching` 识别前台全屏播放器。浏览器和其它全屏应用通过 Windows 媒体会话的播放状态与标题匹配，支持副屏。
 - 宿主取概率最高（≥ 50）的模式，启用绑定 R，然后进入该 M 的
   `cooldown_ms`（10s）冷却；冷却期间 R 继续执行。
 - 当前绑定：
 
 ```json
 "bindings": {
-  "typing":   [ "letter_rain" ],
+  "typing":   [ "typewriter" ],
   "watching": [ "coin_rain" ],
-  "browsing": [], "game": [], "always": []
+  "always": []
 }
 ```
 
-- 打字 → Letter Rain 掉落字母；
+- 打字 → Typewriter 在顶部显示三行文字。打字监控连线进入时依次发送 `ul:all` 和 `sa:7,0,0,,0,,,0,0`。在「响应连线」编辑进入及退出动作。
 - 全屏播放 → Coin Rain 掉落金色圆形白字金币，每颗 lv 随机 0/1；
 - 金币默认 `slot_count=16`、`spawn_interval_ms=500`；屏幕卡顿时继续调大
   `spawn_interval_ms` 或调小 `slot_count`（都在 `coin_rain_config.json`）。
@@ -79,8 +79,8 @@ PP_Monitor.exe --plugin-selftest
 期望包含：
 
 ```
-[plugins] M:activity ... / M:watching ... / R:letter_rain ... / R:coin_rain ...
-[analysis] winner M:activity mode=typing prob=91 -> switch cooldown=10000ms
+[plugins] M:type ... / M:watching ... / R:letter_rain ... / R:coin_rain ...
+[analysis] winner M:type mode=typing prob=91 -> switch cooldown=10000ms
 [analysis] no mode >= 50 (best -1), stop current R
 [analysis] winner M:watching mode=watching prob=60 -> switch cooldown=10000ms
 [plugin-selftest] M=2 R=2 bindings=2 captured=10 letter=1 coin=6 kill=3

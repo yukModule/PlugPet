@@ -66,6 +66,25 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
   const next = structuredClone(local);
   const plugins = [...next.monitors,...next.executors];
   check(data.plugins.length === plugins.length);
+  // Keep typing links and actions from cards saved before the monitor was renamed.
+  if (next.monitors.some(m=>m.name==="type") && !plugins.some(p=>p.name==="activity") &&
+      data.plugins.some((p:Plugin)=>p.name==="activity")) {
+    check(!data.plugins.some((p:Plugin)=>p.name==="type"));
+    for (const p of data.plugins) if (p.name==="activity") p.name="type";
+    for (const link of data.links) if (link.monitor==="activity") link.monitor="type";
+    for (const table of [data.behaviors,data.exitBehaviors]) {
+      if (table?.activity===undefined) continue;
+      check(table.type===undefined);
+      table.type=table.activity;
+      delete table.activity;
+    }
+    for (const p of data.parameters) if (p.name==="activity") {
+      p.name="type";
+      check(p.values && typeof p.values==="object" && !Array.isArray(p.values));
+      for (const key of ["game_prob","watch_prob","browse_prob","game_exe","watch_exe","browse_exe"])
+        delete p.values[key];
+    }
+  }
   for (const plugin of plugins) {
     const item = data.plugins.find((p: Plugin)=>p.name === plugin.name);
     check(item && typeof item.enabled === "boolean");
@@ -82,6 +101,7 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
   const executors = next.executors.map(e=>e.name);
   next.links = data.links.map(({monitor,mode,exec}: State["links"][number])=>{
     check(next.monitors.some(m=>m.name === monitor) && next.modes.includes(mode) && executors.includes(exec));
+    check(monitor!=="type" || mode==="typing");
     return {monitor,mode,exec};
   });
   check(data.always.every((name:string)=>executors.includes(name)));
@@ -108,6 +128,8 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
     seen.add(name);
     const patch: Params["values"] = {};
     for (const [key,v] of Object.entries(values)) {
+      // Legacy typewriter settings no longer control playback. Only restore wire actions.
+      if (name === "typewriter" && key === "anim") continue;
       check(keys.includes(key) && typeof file.values[key] === typeof v);
       check(typeof v === "boolean" ||
         (typeof v === "string" && v.length<=1024 && !/[\r\n\0]/.test(v) && !/net:(join|pair),/i.test(v)) ||
@@ -115,7 +137,6 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
       if (name === "typewriter") {
         if (key.endsWith("_color")) check(typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v));
         if (key === "background_opacity") check(typeof v === "number" && v <= 255);
-        if (key === "anim") check(typeof v === "number" && v <= 15);
         if (key === "font") check(typeof v === "number" && [14,16,20,24,28,32].includes(v));
       }
       if (v !== file.values[key]) patch[key] = v;
@@ -126,7 +147,7 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
 }
 
 export const pluginNames = new Map(Object.entries({
-  activity: "活动监控",
+  type: "打字监控",
   watching: "全屏观影",
   typewriter: "打字机",
   letter_rain: "字母雨",
