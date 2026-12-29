@@ -4,14 +4,14 @@
 
 | 类型 | 作用 | 发布目录 | 生命周期 |
 |---|---|---|---|
-| **M** 监控型 | 每 5s（可配）并行分析用户行为，报告 `typing` / `browsing` / `game` / `watching` 的概率 | `release/PP_Monitor/M_patch/` | 加载后常驻启用 |
+| **M** 监控型 | 每 5s（可配）并行分析用户行为，报告 `typing` / `watching` 的概率 | `release/PP_Monitor/M_patch/` | 加载后常驻启用 |
 | **R** 执行型 | 执行串口命令调控 ESP32 | `release/PP_Monitor/R_patch/` | 概率最高的模式命中的 `bindings` 才启用 |
 
 ```
 PP_Patch/
   include/plugin_api.h                 共用 ABI（PLUGIN_API_VERSION = 4）
   devkit/                             可编译的 M/R 最小示例
-  M_patch/Activity Monitor/            m_activity.dll  行为概率
+  M_patch/Type Monitor/            m_type.dll  打字监控
   M_patch/Watching Monitor/            m_watching.dll  全屏观影
   R_patch/Typewriter/                  typewriter.dll  打字机（三行滚动）
   R_patch/Letter Rain/                 letter_rain.dll 打字字母雨
@@ -81,7 +81,7 @@ PP_Patch/
   "analysis_interval_ms": 5000,
   "min_probability": 50,
   "monitors": [
-    { "name": "activity", "dll": "M_patch\\activity\\m_activity.dll",
+    { "name": "type", "dll": "M_patch\\type\\m_type.dll",
       "enabled": true, "cooldown_ms": 10000, "config": {} },
     { "name": "watching", "dll": "M_patch\\watching\\m_watching.dll",
       "enabled": true, "cooldown_ms": 10000, "config": {} }
@@ -95,7 +95,7 @@ PP_Patch/
   "bindings": {
     "typing":   [ "letter_rain" ],
     "watching": [ "coin_rain" ],
-    "browsing": [], "game": [], "always": []
+    "always": []
   }
 }
 ```
@@ -111,7 +111,7 @@ PP_Patch/
 发布结构是“每个插件一个目录”，DLL 与配置放在一起：
 
 ```
-M_patch/activity/{m_activity.dll, activity_config.json}
+M_patch/type/{m_type.dll, type_config.json}
 M_patch/watching/{m_watching.dll, watching_config.json}
 R_patch/typewriter/{typewriter.dll, typewriter_config.json}
 R_patch/letter_rain/{letter_rain.dll, letter_rain_config.json}
@@ -128,7 +128,7 @@ R_patch/coin_rain/{coin_rain.dll, coin_rain_config.json}
 ## 构建
 
 ```bat
-cd PlugPet\PP_Patch\M_patch\Activity Monitor
+cd PlugPet\PP_Patch\M_patch\Type Monitor
 make
 cd ..\..\M_patch\Watching Monitor
 make

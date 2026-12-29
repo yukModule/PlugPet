@@ -19,7 +19,7 @@ static class PackageTests {
     static string[] Keep={
         "PlugPet.ini","webui.port","PP_Monitor/config.json","PP_Monitor/wireless.dat",
         "PP_Monitor/R_patch/typewriter/typewriter_config.json",
-        "PP_Monitor/M_patch/activity/activity_config.json","PP_Monitor/R_patch/custom/custom.dll",
+        "PP_Monitor/M_patch/type/type_config.json","PP_Monitor/R_patch/custom/custom.dll",
         "sdcard/config.txt","sdcard/anim/user/a.espimg","sdcard/ui/web0.txt","PP_Assistant.html.bak"
     };
     static string Original(string path) {

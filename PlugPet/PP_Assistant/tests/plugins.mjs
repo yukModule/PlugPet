@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { crc, ConfigDeviceError, matchesReply, ConfigTimeout, readPlugins, writePlugins } from "../src/workspace.ts";
 import { profile, decodeProfile } from "../src/pluginProfile.ts";
 
-const state = {monitors:[{name:"activity",enabled:true,cooldown_ms:1000}],
+const state = {monitors:[{name:"type",enabled:true,cooldown_ms:1000}],
   executors:[{name:"response",enabled:true}],always:["response"],modes:["typing"],
-  links:[{monitor:"activity",mode:"typing",exec:"response"}],revision:"localOnly",running:true};
+  links:[{monitor:"type",mode:"typing",exec:"response"}],revision:"localOnly",running:true};
 const files = [{name:"response",values:{enter:"sa:1", delay_ms:20, password:"private"},revision:"localOnly"}];
 const keys = ["enter","delay_ms"];
 const text = profile(state,files,keys);
@@ -51,7 +51,7 @@ test("plugin snapshot uses a separate slot, checks base revision and verifies a 
 });
 
 test("activation steps survive transfer and legacy profiles keep local actions",()=>{
-  const enhanced={...state,monitors:[{...state.monitors[0],persist:true}],exitBehaviors:{activity:[{type:"serial",cmd:"sa:0"}]},behaviors:{activity:[{type:"serial",cmd:"sa:3"},{type:"delay",ms:100}]}};
+  const enhanced={...state,monitors:[{...state.monitors[0],persist:true}],exitBehaviors:{type:[{type:"serial",cmd:"sa:0"}]},behaviors:{type:[{type:"serial",cmd:"sa:3"},{type:"delay",ms:100}]}};
   const wire=profile(enhanced,files,keys);
   assert.deepEqual(decodeProfile(wire,enhanced,files,keys).next,enhanced);
   assert.deepEqual(decodeProfile(text,enhanced,files,keys).next,enhanced);
@@ -59,8 +59,26 @@ test("activation steps survive transfer and legacy profiles keep local actions",
     assert.throws(()=>decodeProfile(bad,enhanced,files,keys));
 });
 
+test("legacy activity profiles retain only typing parameters and wire actions",()=>{
+  const local={...state,behaviors:{},exitBehaviors:{}};
+  const legacy={...state,monitors:[{...state.monitors[0],name:"activity"}],
+    links:[{...state.links[0],monitor:"activity"}],
+    behaviors:{activity:[{type:"serial",cmd:"sa:7"}]},
+    exitBehaviors:{activity:[{type:"serial",cmd:"sa:0"}]}};
+  const old=profile(legacy,[{name:"activity",values:{typing_prob:89,game_prob:99,watch_exe:"vlc.exe"}}],
+    ["typing_prob","game_prob","watch_exe"]);
+  const file={name:"type",values:{typing_prob:88},revision:"r"};
+  const {next,changes}=decodeProfile(old,local,[file],["typing_prob"]);
+  assert.deepEqual(next.links,state.links);
+  assert.deepEqual(next.behaviors.type,legacy.behaviors.activity);
+  assert.deepEqual(next.exitBehaviors.type,legacy.exitBehaviors.activity);
+  assert.deepEqual(changes,[{...file,values:{typing_prob:89}}]);
+  assert.throws(()=>decodeProfile(old.replace('"mode":"typing"','"mode":"watching"'),
+    {...local,modes:["typing","watching"]},[file],["typing_prob"]));
+});
+
 test("typewriter colors and opacity round-trip with strict ranges", () => {
-  const values = {font:24, anim:7, text_color:"#112233", background_color:"#abcdef",
+  const values = {font:24, text_color:"#112233", background_color:"#abcdef",
     border_color:"#999999", background_opacity:220};
   const local = [{name:"typewriter", values, revision:"local"}];
   const fields = Object.keys(values);
@@ -68,6 +86,7 @@ test("typewriter colors and opacity round-trip with strict ranges", () => {
   const restore = value => decodeProfile(value,state,local,fields).changes;
   assert.deepEqual(restore(snapshot.replace("#999999","#FFFFFF").replace("220","0"))[0].values,
     {border_color:"#FFFFFF",background_opacity:0});
-  for (const [from,to] of [["#abcdef","red"],["#999999","#aaa"],["220","256"],['"anim":7','"anim":16'],['"font":24','"font":26']])
+  assert.deepEqual(restore(snapshot.replace('"font":24','"font":24,"anim":7')), []);
+  for (const [from,to] of [["#abcdef","red"],["#999999","#aaa"],["220","256"],['"font":24','"font":26']])
     assert.throws(()=>restore(snapshot.replace(from,to)));
 });

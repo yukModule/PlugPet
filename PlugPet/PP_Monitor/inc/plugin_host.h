@@ -42,3 +42,13 @@ void plugin_host_set_demo_fullscreen(bool on);
 // 读取 config.json 顶层的 hidden_start（默认 false）。供 main.cpp 在创建
 // 任何窗口之前决定“全隐藏启动”：不建托盘图标/日志窗口，并先替换旧实例。
 bool plugin_host_config_hidden_start();
+
+// Latest completed analysis, one peak probability per enabled M plugin.
+struct MonitorScore {
+    char name[64];
+    int probability;
+};
+struct MonitorScores {
+    MonitorScore items[16];
+};
+MonitorScores plugin_host_scores();

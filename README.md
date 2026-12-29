@@ -118,7 +118,7 @@ PP_Monitor.exe --demo-watch     :: 测试观影模式
 ```
 Windows：全局键盘钩子 / 前台窗口 / 全屏检测 / 空闲时间
    └─ PP_Monitor 宿主
-        ├─ M 插件（监控型，并行分析）  activity、watching
+        ├─ M 插件（监控型，并行分析）  type、watching
         ├─ 概率仲裁（最高且 ≥ 阈值）+ 冷却
         └─ R 插件（执行型）            typewriter、letter_rain、coin_rain、response
                 │ UART 115200 8N1（cn:esp 握手）
@@ -193,7 +193,7 @@ WebUI 的素材制作页可独立完成 GIF/图片导入、`.espimg` 生成并�
 
 ## 插件使用
 
-发布包默认将 `activity` 的打字模式连到[打字机](PlugPet/PP_Patch/R_patch/Typewriter/README.md)：在「插件管理 → 插件参数 → 打字机」设置动画编号、字号、文字颜色、文本框底色、边框颜色和背景透明度。插件会显示全局按键，输入敏感信息前请暂停监控；只需切换动画时可改接[通用响应](PlugPet/PP_Patch/README.md#通用响应)。宿主 `config.json` 的 `hidden_start`、`analysis_interval_ms`、`min_probability`、`monitors`、`executors`、`bindings`、`links`、`behaviors` 等字段说明见 [PP_Monitor 说明](PlugPet/PP_Monitor/README.md)。
+发布包默认将 `type` 的打字模式连到[打字机](PlugPet/PP_Patch/R_patch/Typewriter/README.md)：在「插件管理 → 插件参数 → 打字机」设置字号、文字颜色、文本框底色、边框颜色和背景透明度。动画在「响应连线」的进入和退出动作中配置。插件会显示全局按键，输入敏感信息前请暂停监控；只需切换动画时可改接[通用响应](PlugPet/PP_Patch/README.md#通用响应)。宿主 `config.json` 的 `hidden_start`、`analysis_interval_ms`、`min_probability`、`monitors`、`executors`、`bindings`、`links`、`behaviors` 等字段说明见 [PP_Monitor 说明](PlugPet/PP_Monitor/README.md)。
 
 ## 已知限制
 
@@ -201,7 +201,7 @@ WebUI 的素材制作页可独立完成 GIF/图片导入、`.espimg` 生成并�
 - **RTC**：无电池，掉电后需主机用 `cn:rtc` 重设时间（联网后由 NTP 校时）。
 - **输入法**：低级键盘钩子读取物理按键，拼音输入会被当作打字。
 - **权限**：普通权限收不到管理员程序窗口的按键。
-- **全屏游戏**：建议在 `activity_config.json` 的 `game_exe` 中显式配置，否则可能被 Watching 的通用全屏概率命中。
+- **观影识别**：支持副屏全屏播放。浏览器需与正在播放的 Windows 媒体会话匹配，站点未提供会话或标题不一致时可能漏判。
 - **TF 卡**：仅支持 FAT32（不支持 exFAT），挂载失败不会自动格式化。
 
 ## 相关文档

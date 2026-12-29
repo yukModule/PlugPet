@@ -3,6 +3,7 @@ import { ref, watch, computed } from "vue";
 import { bridge, applyMonitorLink } from "./bridge";
 import BehaviorEditor from "./BehaviorEditor.vue";
 import { fonts } from "./project";
+import MonitorTerminal from "./MonitorTerminal.vue";
 import Graph from "./Graph.vue";
 import { ConfigDeviceError, readPlugins, writePlugins } from "./workspace";
 import { pluginNames, profile, decodeProfile, type Action, type State, type Params } from "./pluginProfile";
@@ -21,6 +22,16 @@ const params = ref<Params>(),
 const changed = computed(
   () => params.value && JSON.stringify(params.value) !== original.value,
 );
+const enabledPlugins = computed(() => [
+  ...(state.value?.monitors ?? []).filter(p=>p.enabled).map(p=>({name:p.name,kind:"M"})),
+  ...(state.value?.executors ?? []).filter(p=>p.enabled).map(p=>({name:p.name,kind:"R"})),
+]);
+const activeParams = computed(()=>enabledPlugins.value.some(p=>p.name===params.value?.name));
+function updateRunning(running:boolean) {
+  if (!state.value || running===state.value.running) return;
+  state.value.running=running;
+  snapshot.value=JSON.stringify({...JSON.parse(snapshot.value),running});
+}
 const selected = ref(-1);
 const wire = computed(()=>state.value?.links[selected.value]);
 function editWire(index:number) {
@@ -45,20 +56,17 @@ function applyActions(actions:Action[], exits:Action[], persist:boolean, openPar
   selected.value=-1;
   status.value="已应用进入和退出动作，请保存全部修改。";
   if (openParams) {
-    view.value="插件参数";
-    if (params.value?.name!==exec) void settings(exec);
+    if (enabledPlugins.value.some(p=>p.name===exec)) {
+      view.value="插件参数";
+      if (params.value?.name!==exec) void settings(exec);
+    } else openTab("插件参数");
   }
 }
 const titles: Record<string, string> = {
   typing_min_keys: "最少按键数",
   typing_window_ms: "统计窗口 (ms)",
-  typing_prob: "打字概率 (%)",
-  game_prob: "游戏概率 (%)",
-  watch_prob: "观影概率 (%)",
-  browse_prob: "浏览概率 (%)",
-  browse_exe: "浏览器进程",
+  typing_prob: "打字基础概率 (%)",
   watch_exe: "播放器进程",
-  game_exe: "游戏进程",
   browser_exe: "浏览器进程",
   prob_player: "播放器概率 (%)",
   prob_browser: "浏览器概率 (%)",
@@ -71,7 +79,6 @@ const titles: Record<string, string> = {
   margin_ms: "余量 (ms)",
   size: "尺寸",
   font: "字号",
-  anim: "播放动画",
   text_color: "文字颜色",
   background_color: "文本框背景颜色",
   border_color: "文本框边框颜色",
@@ -153,9 +160,14 @@ async function syncPlugins(upload: boolean) {
 }
 function openTab(label: string) {
   view.value = label;
-  if (label !== "插件参数" || params.value || !state.value) return;
-  const first = state.value.monitors[0] ?? state.value.executors[0];
+  if (label !== "插件参数" || activeParams.value || changed.value || !state.value) return;
+  const first = enabledPlugins.value[0];
   if (first) void settings(first.name);
+}
+function setParams(result: Params) {
+  if (result.name === "typewriter") delete result.values.anim;
+  params.value = result;
+  original.value = JSON.stringify(result);
 }
 async function settings(name: string, save = false) {
   if (!save && changed.value && !confirm("放弃当前参数修改？")) return;
@@ -167,8 +179,7 @@ async function settings(name: string, save = false) {
       save ? "update" : "parameters",
       save ? params.value : { name },
     );
-    params.value = result;
-    original.value = JSON.stringify(result);
+    setParams(result);
     status.value = save
       ? "参数已保存，Monitor 将自动重载。"
       : "独立保存参数，或点击「保存全部修改」同时保存连线与动作。";
@@ -191,8 +202,7 @@ async function saveAll() {
   try {
     if (params.value && changed.value) {
       const result = await bridge<Params>("update", params.value);
-      params.value = result;
-      original.value = JSON.stringify(result);
+      setParams(result);
       savedParams = true;
     }
     if (dirty.value) {
@@ -236,7 +246,7 @@ async function run(op: string) {
           ? "已请求重新加载。"
           : "M 识别行为，R 执行响应。常驻插件无需连线。";
     if (view.value==="插件参数") {
-      const plugins=[...next.monitors,...next.executors];
+      const plugins=enabledPlugins.value;
       const current=plugins.find(p=>p.name===currentName) ?? plugins[0];
       if (current) await settings(current.name);
     }
@@ -263,10 +273,7 @@ async function useLink() {
   finally {
     await refreshLink();
     const actual=await bridge<State>("monitor").catch(()=>undefined);
-    if (actual && state.value) {
-      state.value.running=actual.running;
-      snapshot.value=JSON.stringify({...JSON.parse(snapshot.value),running:actual.running});
-    }
+    if (actual) updateRunning(actual.running);
     busy.value=false;
   }
 }
@@ -293,7 +300,7 @@ watch(()=>props.visible,visible=>{
       </button>
     </div>
     <div class="pluginTabs" v-if="state" role="group" aria-label="插件设置">
-      <button v-for="label in ['响应连线','插件参数','输出与同步']" :key="label" :aria-pressed="view===label" @click="openTab(label)">{{ label }}<span v-if="(label==='响应连线' && dirty) || (label==='插件参数' && changed)"> *</span></button>
+      <button v-for="label in ['响应连线','插件参数','Monitor 终端','输出与同步']" :key="label" :aria-pressed="view===label" @click="openTab(label)">{{ label }}<span v-if="(label==='响应连线' && dirty) || (label==='插件参数' && changed)"> *</span></button>
       <span class="grow" />
       <button class="output" @click="view='输出与同步'">输出 · {{wifi === undefined ? '未知' : wifi ? 'Wi-Fi' : 'USB'}}{{ mismatch ? ' · 与当前连接不同' : '' }}</button>
     </div>
@@ -322,24 +329,26 @@ watch(()=>props.visible,visible=>{
       <BehaviorEditor v-if="wire" :link="wire" :persist="!!recognizer?.persist" :actions="state.behaviors?.[wire.monitor] ?? []" :exits="state.exitBehaviors?.[wire.monitor] ?? []"
         :shared="state.links.filter(l=>l.monitor===wire?.monitor).length"
         @close="selected=-1" @remove="removeWire" @apply="applyActions" />
+      <MonitorTerminal v-if="visible && view==='Monitor 终端'" @running="updateRunning" />
       <div v-show="view==='插件参数'" class="parameterPane">
-        <p v-if="!params">选择一个识别或响应插件，编辑它的运行参数。</p>
-        <div class="tools" style="flex-wrap: wrap">
+        <div class="tools" v-if="enabledPlugins.length">
           <button
-            v-for="plugin in [...state.monitors, ...state.executors]"
+            v-for="plugin in enabledPlugins"
             :key="plugin.name"
             :title="plugin.name"
             :aria-pressed="params?.name === plugin.name"
             @click="settings(plugin.name)"
           >
+            <b :class="{orange:plugin.kind==='R'}">{{ plugin.kind }}</b>
             {{ pluginNames.get(plugin.name) ?? plugin.name }}
           </button>
         </div>
-        <section v-if="params">
+        <section v-if="params && activeParams">
           <strong>{{ params.dll || params.name }}</strong>
           <p>{{ params.source }} {{ params.template ? ' · 已读取 DLL 参数模板' : '' }}</p>
           <p v-if="!Object.keys(params.values).length">没有可编辑参数。请检查 DLL 是否提供 PP_CONFIG 或同目录的 {{ params.name }}_config.json。</p>
           <p v-if="params.name==='response'">进入指令必填。延迟指令从进入成功后开始计时，退出指令在插件停用时发送。</p>
+          <p v-if="params.name === 'typewriter'">在「响应连线」中点击打字机连线，设置进入和退出时播放动画的串口指令。</p>
           <div v-if="params.name === 'typewriter' && params.values.text_color" class="typePreview">
             <div :style="{
               color: String(params.values.text_color),
@@ -357,9 +366,6 @@ watch(()=>props.visible,visible=>{
             {{ titles[k] || k }}
             <select v-if="params.name === 'typewriter' && k === 'font'" v-model.number="params.values[k]">
               <option v-for="size in fonts" :key="size" :value="size">{{ size }} px</option>
-            </select>
-            <select v-else-if="params.name === 'typewriter' && k === 'anim'" v-model.number="params.values[k]">
-              <option v-for="n in 16" :key="n" :value="n - 1">[anim:{{ n - 1 }}]</option>
             </select>
             <span class="typeStyle" v-else-if="params.name === 'typewriter' && k.endsWith('_color')">
               <input type="color" v-model="params.values[k]" />
@@ -395,6 +401,8 @@ watch(()=>props.visible,visible=>{
             仅保存{{ pluginNames.get(params.name) ?? params.name }}参数
           </button>
         </section>
+        <p v-else-if="changed">已停用的插件仍有参数修改。可保存全部修改，或重新勾选后继续编辑。</p>
+        <p v-else>{{ enabledPlugins.length ? "请选择插件编辑参数。" : "请先在「响应连线」中勾选要启用的插件。" }}</p>
       </div>
     </template>
     <div class="tools pluginSave">
@@ -417,7 +425,13 @@ watch(()=>props.visible,visible=>{
 .pluginTabs button[aria-pressed=true] {border-radius:0;box-shadow:inset 0 -2px var(--accent);color:var(--accent)}
 .pluginEditor .pluginSave {background:var(--pane);padding:12px 0 0;border-top:1px solid var(--line);margin-top:18px}
 .pluginSave p {overflow-wrap:anywhere;color:var(--quiet)}
-.parameterPane {max-width:860px;margin:20px auto}
+.parameterPane {display:grid;grid-template-columns:minmax(160px,22%) minmax(0,1fr);gap:18px;align-items:start;margin:20px auto}
+.parameterPane p:only-child {grid-column:1/-1}
+.parameterPane .tools {flex-direction:column;align-items:stretch;margin:0}
+.parameterPane .tools button {display:flex;gap:10px;align-items:center;text-align:left;overflow-wrap:anywhere}
+.parameterPane b {background:#187fa7;color:white;padding:3px 6px;border-radius:6px}
+.parameterPane b.orange {background:#b66521}
+@media(max-width:800px){.parameterPane {grid-template-columns:minmax(0,1fr)}}
 .parameterPane section {background:var(--surface);border-radius:6px}
 .parameterPane .tools {margin-bottom:18px}
 .parameterPane .tools button {border:1px solid var(--line);padding:10px 15px}

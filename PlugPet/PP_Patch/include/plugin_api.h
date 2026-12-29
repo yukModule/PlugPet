@@ -38,7 +38,7 @@ typedef struct plugin_port_desc {
 
 /* 插件自描述信息。plugin_api.manifest 指向静态数据，无需释放。 */
 typedef struct plugin_manifest {
-    const char *display_name;       /* 中文显示名，例如 "活动监控" */
+    const char *display_name;       /* 中文显示名，例如 "打字监控" */
     const char *description;        /* 一句话说明 */
     const char *kind;               /* "M" 监控型 / "R" 执行型 */
     uint32_t input_count;

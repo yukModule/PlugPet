@@ -1,15 +1,6 @@
-/*
- * Watching Monitor — M 型（监控）插件：全屏播放（观影）识别
- *
- * 每个分析周期（由宿主按 analysis_interval_ms 驱动）检查前台窗口是否
- * 全屏；若是，按 exe 类型报告 "watching" 概率：
- *   watch_exe 列表（播放器）   -> prob_player   (默认 95)
- *   browser_exe 列表（网页视频）-> prob_browser  (默认 80)
- *   其它全屏窗口              -> prob_fullscreen(默认 60)
- *
- * 与 Activity Monitor 并行运行：全屏游戏时若 Activity 的 game_exe 命中了
- * 更高的 game 概率，则 game 会胜出。
- */
+#include "media_session.h"
+#include <memory>
+#include "video_activity.h"
 #include "plugin_api.h"
 
 #include <windows.h>
@@ -226,31 +217,59 @@ void plugin_disable()
     s_enabled = false;
 }
 
-void plugin_on_analyze(uint64_t now_ms)
+int score(const char *exe, bool playing)
 {
-    (void)now_ms;
-    if (!s_enabled || g_host == nullptr || g_host->is_fullscreen == nullptr) {
-        return;
-    }
-    if (!g_host->is_fullscreen(g_host->ctx)) {
-        return;
-    }
+    if (!exe || !*exe) return 0;
+    if (in_list(&s_cfg.browser, exe)) return playing ? s_cfg.prob_browser : 0;
+    if (in_list(&s_cfg.watch, exe)) return s_cfg.prob_player;
+    return playing ? s_cfg.prob_fullscreen : 0;
+}
 
-    plugin_foreground fg;
-    memset(&fg, 0, sizeof(fg));
-    g_host->get_foreground(g_host->ctx, &fg);
+struct Analysis {
+    int best = 0;
+    std::unique_ptr<media::PlaybackSessions> sessions;
+};
 
-    int prob;
-    if (in_list(&s_cfg.watch, fg.exe)) {
-        prob = s_cfg.prob_player;
-    } else if (in_list(&s_cfg.browser, fg.exe)) {
-        prob = s_cfg.prob_browser;
-    } else {
-        prob = s_cfg.prob_fullscreen;
+// Check the exposed window on each screen. A full-screen browser may remain
+// visible while keyboard focus moves to a different monitor.
+BOOL CALLBACK check_monitor(HMONITOR, HDC, LPRECT screen, LPARAM context)
+{
+    auto &analysis = *reinterpret_cast<Analysis *>(context);
+    HWND window = video::visible_window(*screen);
+    if (!video::fullscreen_client(window) || window == GetShellWindow() ||
+        window == GetDesktopWindow()) return TRUE;
+
+    wchar_t exe[MAX_PATH];
+    char name[128];
+    if (!video::executable(window, exe, MAX_PATH) ||
+        !WideCharToMultiByte(CP_UTF8, 0, exe, -1, name, sizeof(name), nullptr, nullptr)) return TRUE;
+    CharLowerBuffA(name, static_cast<DWORD>(strlen(name)));
+    int prob = score(name, true);
+    if (prob <= analysis.best) return TRUE;
+
+    wchar_t title[1024];
+    if (!GetWindowTextW(window, title, 1024)) return TRUE;
+    if (!analysis.sessions) analysis.sessions.reset(new media::PlaybackSessions);
+    if (analysis.sessions->playing(exe, title) && video::fullscreen_client(window)) {
+        analysis.best = prob;
     }
-    if (prob > 0 && g_host->report_probability != nullptr) {
-        g_host->report_probability(g_host->ctx, "watching", prob);
+    return TRUE;
+}
+
+void plugin_on_analyze(uint64_t)
+{
+    if (!s_enabled || !g_host || !g_host->report_probability) return;
+    Analysis analysis;
+    // Preserve the foreground player rule and the host's simulated player.
+    plugin_foreground fg{};
+    if (g_host->get_foreground && !g_host->get_foreground(g_host->ctx, &fg)) return;
+    if (g_host->is_fullscreen && g_host->is_fullscreen(g_host->ctx)) {
+        analysis.best = score(fg.exe, false);
     }
+    if (!analysis.best)
+        EnumDisplayMonitors(nullptr, nullptr, check_monitor, reinterpret_cast<LPARAM>(&analysis));
+    if (analysis.best > 0)
+        g_host->report_probability(g_host->ctx, "watching", analysis.best);
 }
 
 int plugin_reconfigure(const char *config_json)
@@ -260,12 +279,12 @@ int plugin_reconfigure(const char *config_json)
 }
 
 const plugin_port_desc s_outputs[] = {
-    {"watching", "观影", "前台窗口全屏且属于播放器/浏览器/其它全屏"},
+    {"watching", "观影", "前台全屏播放器，或与正在播放的媒体会话匹配的全屏窗口"},
 };
 
 const plugin_manifest s_manifest = {
     "全屏观影监控",
-    "通过前台窗口是否全屏识别观影：播放器 95 / 浏览器 80 / 其它全屏 60。",
+    "支持多屏观影。浏览器全屏且匹配正在播放的系统媒体会话时，默认报告 80 分。",
     "M",
     0,
     nullptr,
@@ -276,7 +295,7 @@ const plugin_manifest s_manifest = {
 const plugin_api s_api = {
     PLUGIN_API_VERSION,
     "watching",
-    "1.1.0",
+    "1.3.0",
     0,
     plugin_init,
     plugin_shutdown,

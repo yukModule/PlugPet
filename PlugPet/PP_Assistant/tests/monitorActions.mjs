@@ -20,12 +20,12 @@ test("Monitor orders exit before entry, handles idle, persist and repeated winne
     copy("PP_Monitor.exe");
     const cfg={
       version:3,analysis_interval_ms:5000,min_probability:50,
-      monitors:[plugin("activity","M_patch/activity/m_activity.dll"),plugin("watching","M_patch/watching/m_watching.dll")],
+      monitors:[plugin("type","M_patch/type/m_type.dll"),plugin("watching","M_patch/watching/m_watching.dll")],
       executors:[plugin("letter_rain","R_patch/letter_rain/letter_rain.dll"),plugin("coin_rain","R_patch/coin_rain/coin_rain.dll")],
       bindings:{typing:["letter_rain"],watching:["coin_rain"],always:[]},
-      links:[{monitor:"activity",mode:"typing",exec:"letter_rain"},{monitor:"watching",mode:"watching",exec:"coin_rain"}],
-      behaviors:{activity:[serial("enterA")],watching:[serial("enterB")]},
-      exitBehaviors:{activity:[serial("leaveA"),{type:"delay",ms:42},{type:"wait_serial",match:"ack",timeout_ms:50},serial("doneA")],watching:[serial("leaveB")]}
+      links:[{monitor:"type",mode:"typing",exec:"letter_rain"},{monitor:"watching",mode:"watching",exec:"coin_rain"}],
+      behaviors:{type:[serial("enterA")],watching:[serial("enterB")]},
+      exitBehaviors:{type:[serial("leaveA"),{type:"delay",ms:42},{type:"wait_serial",match:"ack",timeout_ms:50},serial("doneA")],watching:[serial("leaveB")]}
     };
     for (const persist of [false,true]) {
       for(const m of cfg.monitors) m.persist=persist;

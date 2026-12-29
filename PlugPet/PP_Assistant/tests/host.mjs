@@ -23,7 +23,7 @@ test(
     const port = String(server.address().port);
     await new Promise((r) => server.close(r));
     const root = mkdtempSync(join(tmpdir(), "plugpet-host-"));
-    mkdirSync(join(root, "PP_Monitor/M_patch/activity"), { recursive: true });
+    mkdirSync(join(root, "PP_Monitor/M_patch/type"), { recursive: true });
     mkdirSync(join(root, "PP_Firmware"));
     for (const file of [
       "manifest.json", "PP_Firmware/firmware.bin",
@@ -32,14 +32,14 @@ test(
       "PlugPetBus.dll",
       "PP_Assistant.html",
       "PP_Monitor/config.json",
-      "PP_Monitor/M_patch/activity/activity_config.json",
+      "PP_Monitor/M_patch/type/type_config.json",
     ])
       copyFileSync(
         new URL("../../../release/" + file, import.meta.url),
         join(root, file),
       );
     const builtins = {
-      activity:"M_patch/activity/m_activity", watching:"M_patch/watching/m_watching",
+      type:"M_patch/type/m_type", watching:"M_patch/watching/m_watching",
       response:"R_patch/response/response", coin_rain:"R_patch/coin_rain/coin_rain",
       typewriter:"R_patch/typewriter/typewriter",
       letter_rain:"R_patch/letter_rain/letter_rain"
@@ -98,12 +98,14 @@ test(
       assert.equal((await post({op:"deviceVersion",version:"261220"})).status,200);
       assert.equal((await post({op:"deviceVersion",version:"invalid"})).status,400);
       assert.equal((await post({op:"deviceVersion",version:""})).status,200);
+      assert.deepEqual(await (await post({op:"monitorTerminal"})).json(),{running:false});
+      assert.equal((await post({op:"monitorTerminal"},"https://example.com")).status,403);
       const bundle = (site = origin) => post({}, site, "/bundled-firmware");
       assert.equal((await bundle("https://example.com")).status,403);
       const bin = await bundle();
       assert.equal(bin.status,200);
       assert.deepEqual(Buffer.from(await bin.arrayBuffer()),readFileSync(join(root,"PP_Firmware/firmware.bin")));
-      assert.equal(JSON.parse(readFileSync(join(root,"manifest.json"),"utf8")).hostApi,7);
+      assert.equal(JSON.parse(readFileSync(join(root,"manifest.json"),"utf8")).hostApi,8);
       mkdirSync(join(root,"sdcard/anim/a"),{recursive:true});
       writeFileSync(join(root,"sdcard/config.txt"),"# test");
       writeFileSync(join(root,"sdcard/anim/a/1.espimg"),"123456789");
@@ -135,14 +137,15 @@ test(
         400,
       );
       const params = await (
-        await post({ op: "parameters", name: "activity" })
+        await post({ op: "parameters", name: "type" })
       ).json();
+      assert.deepEqual(Object.keys(params.values).sort(),["typing_min_keys","typing_prob","typing_window_ms"]);
       for(const name of Object.keys(builtins)) {
         const p=await (await post({op:"parameters",name})).json();
         assert.equal(p.template,true,JSON.stringify(p));
         assert.ok(Object.keys(p.values).length>0);
         if(name==="typewriter") {
-          assert.equal(p.values.anim,7);
+          assert.ok(!("anim" in p.values));
           assert.equal(p.values.background_opacity,220);
           const saved=await post({...p,op:"update",values:{font:24,border_color:"#123ABC",background_opacity:0}});
           assert.equal(saved.status,200);
@@ -174,7 +177,7 @@ test(
       assert.equal(
         JSON.parse(
           readFileSync(
-            join(root, "PP_Monitor/M_patch/activity/activity_config.json"),
+            join(root, "PP_Monitor/M_patch/type/type_config.json"),
             "utf8",
           ),
         ).typing_prob,
@@ -192,23 +195,23 @@ test(
       const steps=[{type:"serial",cmd:"sa:3"},{type:"delay",ms:50},
         {type:"wait_serial",match:"bk:esp",timeout_ms:2000},{type:"log",text:"完成"}];
       for(const bad of [Array(17).fill(steps[0]),[{type:"delay",ms:-1}],[{type:"serial",cmd:"a\nb"}]])
-        assert.equal((await post({...state,op:"save",behaviors:{activity:bad}})).status,400);
-      assert.equal((await post({...state,op:"save",exitBehaviors:{activity:[{type:"serial",cmd:""}]}})).status,400);
+        assert.equal((await post({...state,op:"save",behaviors:{type:bad}})).status,400);
+      assert.equal((await post({...state,op:"save",exitBehaviors:{type:[{type:"serial",cmd:""}]}})).status,400);
       state.monitors[0].persist=!state.monitors[0].persist;
-      state.exitBehaviors.activity=steps.slice().reverse();
-      state.behaviors.activity=steps;
+      state.exitBehaviors.type=steps.slice().reverse();
+      state.behaviors.type=steps;
       const edit = { ...state, op: "save" };
       const saved = await post(edit);
       assert.equal(saved.status, 200, await saved.text());
       assert.equal(readFileSync(cfg + ".webui.bak", "utf8"), before);
       const next = JSON.parse(readFileSync(cfg, "utf8"));
       assert.equal(next.monitors[0].persist,state.monitors[0].persist);
-      assert.deepEqual(next.exitBehaviors.activity,state.exitBehaviors.activity);
-      assert.deepEqual(next.behaviors.activity,steps);
+      assert.deepEqual(next.exitBehaviors.type,state.exitBehaviors.type);
+      assert.deepEqual(next.behaviors.type,steps);
       assert.equal(next.hidden_start, !state.showTray);
       assert.equal(next.monitors[0].enabled, state.monitors[0].enabled);
       assert.deepEqual(next.executors, JSON.parse(before).executors);
-      assert.deepEqual(next.behaviors, {...JSON.parse(before).behaviors,activity:steps});
+      assert.deepEqual(next.behaviors, {...JSON.parse(before).behaviors,type:steps});
       assert.equal((await post(edit)).status, 400);
       const latest = await (await post({ op: "monitor" })).json();
       assert.equal(
@@ -227,11 +230,11 @@ test(
       );
       assert.deepEqual(JSON.parse(readFileSync(cfg, "utf8")).links, []);
       const disconnected=await (await post({op:"monitor"})).json();
-      assert.deepEqual(disconnected.exitBehaviors.activity,state.exitBehaviors.activity);
-      disconnected.exitBehaviors.activity=[];
+      assert.deepEqual(disconnected.exitBehaviors.type,state.exitBehaviors.type);
+      disconnected.exitBehaviors.type=[];
       const cleared=await (await post({...disconnected,op:"save"})).json();
-      assert.equal(cleared.exitBehaviors.activity,undefined);
-      assert.deepEqual(cleared.behaviors.activity,steps);
+      assert.equal(cleared.exitBehaviors.type,undefined);
+      assert.deepEqual(cleared.behaviors.type,steps);
       const duplicate = spawnSync(join(root, "PlugPet.exe"), ["--web"], {
         windowsHide: true, timeout: 4000, encoding: "utf8",
         env: { ...process.env, WEBUI_NO_BROWSER: "1", WEBUI_PORT: port },

@@ -46,6 +46,8 @@ onMounted(() => {
     const saved = JSON.parse(localStorage.getItem(key) || "{}");
     for (const [id, p] of Object.entries<Point>(saved))
       if (Number.isFinite(p.x) && Number.isFinite(p.y)) positions.value[id] = p;
+    if (!positions.value["M:type"] && positions.value["M:activity"])
+      positions.value["M:type"] = positions.value["M:activity"];
   } catch {}
 });
 onUnmounted(() => observer.disconnect());
@@ -159,6 +161,10 @@ function connect(exec: string, mode: string) {
       tip.value = matches.length
         ? "点击具体连线编辑"
         : "请先选择 M 的模式输出";
+    return;
+  }
+  if (monitor === "type" && mode !== "typing") {
+    tip.value = "打字监控只能连接打字模式";
     return;
   }
   if (matches.some((l) => l.monitor === monitor)) {

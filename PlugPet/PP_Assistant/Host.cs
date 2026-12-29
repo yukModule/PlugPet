@@ -218,6 +218,46 @@ class Host {
         }
         return new {name,dll,source,template,revision,values=editable};
     }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp,uint flags,uint timeout,out IntPtr result);
+
+    static object MonitorTerminal() {
+        using(var proc=MonitorProcess()) {
+            if(proc==null) return new {running=false};
+            IntPtr hwnd=IntPtr.Zero;
+            while((hwnd=FindWindowEx(IntPtr.Zero,hwnd,"PlugPetMonitorTrayWindow",null))!=IntPtr.Zero) {
+                int pid;
+                GetWindowThreadProcessId(hwnd,out pid);
+                if(pid!=proc.Id) continue;
+                // main.cpp terminal_snapshot: 16 UTF-8 names + int32 scores, then a UTF-16 log tail.
+                const int offset=16*68;
+                long nonce=BitConverter.ToInt64(Guid.NewGuid().ToByteArray(),0) & long.MaxValue;
+                using(var mapping=System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(
+                    @"Local\PlugPetTerminal-"+nonce,offset+32768))
+                using(var view=mapping.CreateViewAccessor()) {
+                    IntPtr result;
+                    Require(SendMessageTimeout(hwnd,0x8000+11,new IntPtr(nonce),IntPtr.Zero,2,300,out result)!=IntPtr.Zero
+                        && result!=IntPtr.Zero,"Monitor 未响应，请确认已启动配套版本。");
+                    var scores=new List<object>();
+                    var bytes=new byte[64];
+                    for(int i=0;i<offset;i+=68) {
+                        view.ReadArray(i,bytes,0,64);
+                        if(bytes[0]==0) break;
+                        scores.Add(new {name=Encoding.UTF8.GetString(bytes).TrimEnd('\0'),value=view.ReadInt32(i+64)});
+                    }
+                    var log=new byte[32768];
+                    view.ReadArray(offset,log,0,log.Length);
+                    return new {running=true,scores,log=Encoding.Unicode.GetString(log).TrimEnd('\0')};
+                }
+            }
+            throw new Exception("正在等待 Monitor 就绪…");
+        }
+    }
+
     static object MonitorApi(Map body,string op) {
         using(var proc=MonitorProcess()) {
             if(op=="start" && proc==null) {
@@ -416,7 +456,7 @@ class Host {
         var info=(Map)parser.DeserializeObject(utf.GetString(manifest));
         int hostApi=(int)info["hostApi"];
         Require((string)info["version"]==tag.Substring(tag.Length-6),"发布版本与清单不一致");
-        Require(hostApi==7,"需要更新桌面程序，请打开「检查所有更新」。");
+        Require(hostApi==8,"需要更新桌面程序，请打开「检查所有更新」。");
         byte[] html=Fetch(url+"PP_Assistant.html",8388608);
         Require(Digest(html)==(string)info["htmlSha256"] && utf.GetString(html).Contains("name=\"plugpet-version\" content=\""+info["version"]+"\""),"页面校验失败");
         return html;
@@ -548,6 +588,7 @@ class Host {
         }
         if(op=="discover") return Discover();
         if(op=="parameters" || op=="update") return Parameters(b,op=="update");
+        if(op=="monitorTerminal") return MonitorTerminal();
         if(new[]{"monitor","start","stop","save","reload"}.Contains(op)) return MonitorApi(b,op);
         Require(native,"共享串口组件不可用");
         var names=(op=="ports"||op=="open")?SerialPort.GetPortNames().Where(n=>System.Text.RegularExpressions.Regex.IsMatch(n,@"^COM[0-9]{1,5}$")).ToArray():null;
