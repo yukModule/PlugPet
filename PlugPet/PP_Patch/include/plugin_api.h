@@ -27,8 +27,8 @@
 
 /* 插件端口描述（用于 PP_Assistant 图形化配置/仿真）。
  *   M 插件：outputs 列出它可能 report_probability() 的模式；
- *            物理上仍只有一个“模式输出”口，模式名就是绑定键。
- *   R 插件：inputs 列出它接受绑定的模式名（bindings 的键）。
+ *            WebUI 为每个模式分别绘制输出口，模式名就是绑定键。
+ *   R 插件：inputs 列出它接受绑定的模式名，通用输入可声明 "*"。
  * id 必须与 config.json 的 bindings 键完全一致，例如 "typing"。 */
 typedef struct plugin_port_desc {
     const char *id;

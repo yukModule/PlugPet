@@ -141,12 +141,13 @@ sealed class DesktopPackage {
 sealed class DesktopInstall {
     // No config, scripts, user plug-ins, browser data or TF assets. Update
     // the bundled image together with the manifest. No device access here.
+    const string Music = "PP_Monitor/M_patch/music/m_music.dll";
     const string Typewriter = "PP_Monitor/R_patch/typewriter/typewriter.dll";
     internal static readonly string[] Files={
         "PlugPet.exe","PlugPetBus.dll","PlugPetFlash.exe",
         "PP_Monitor/PP_Monitor.exe",
         "PP_Monitor/M_patch/type/m_type.dll",
-        "PP_Monitor/M_patch/watching/m_watching.dll",
+        "PP_Monitor/M_patch/watching/m_watching.dll", Music,
         "PP_Monitor/R_patch/coin_rain/coin_rain.dll",
         "PP_Monitor/R_patch/letter_rain/letter_rain.dll",
         "PP_Monitor/R_patch/response/response.dll", Typewriter,
@@ -280,9 +281,9 @@ sealed class DesktopInstall {
     internal void Apply(int resume) {
         ValidatePaths();
         Check(!Pending,"已有更新操作。");
-        // Older installations have no typewriter directory or binding. Update
+        // Older installations may not have typewriter or music. Update
         // existing binaries only, without installing or enabling a new plugin.
-        var installed=Files.Where(name=>name!=Typewriter || File.Exists(Target(name))).ToArray();
+        var installed=Files.Where(name=>(name!=Typewriter && name!=Music) || File.Exists(Target(name))).ToArray();
         foreach(var name in installed)
             Check(File.Exists(Target(name)) && File.Exists(Slot(name,".new")) && !File.Exists(Slot(name,".old")),
                   "安装不完整，请重新解压完整包。缺少或冲突的文件："+name);

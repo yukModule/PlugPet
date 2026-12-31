@@ -9,6 +9,8 @@ import {
   writeFileSync,
   rmSync,
 } from "node:fs";
+import { inputTrigger } from "../src/pluginProfile.ts";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -39,7 +41,7 @@ test(
         join(root, file),
       );
     const builtins = {
-      type:"M_patch/type/m_type", watching:"M_patch/watching/m_watching",
+      music:"M_patch/music/m_music", type:"M_patch/type/m_type", watching:"M_patch/watching/m_watching",
       response:"R_patch/response/response", coin_rain:"R_patch/coin_rain/coin_rain",
       typewriter:"R_patch/typewriter/typewriter",
       letter_rain:"R_patch/letter_rain/letter_rain"
@@ -105,7 +107,7 @@ test(
       const bin = await bundle();
       assert.equal(bin.status,200);
       assert.deepEqual(Buffer.from(await bin.arrayBuffer()),readFileSync(join(root,"PP_Firmware/firmware.bin")));
-      assert.equal(JSON.parse(readFileSync(join(root,"manifest.json"),"utf8")).hostApi,8);
+      assert.equal(JSON.parse(readFileSync(join(root,"manifest.json"),"utf8")).hostApi,9);
       mkdirSync(join(root,"sdcard/anim/a"),{recursive:true});
       writeFileSync(join(root,"sdcard/config.txt"),"# test");
       writeFileSync(join(root,"sdcard/anim/a/1.espimg"),"123456789");
@@ -144,6 +146,10 @@ test(
         const p=await (await post({op:"parameters",name})).json();
         assert.equal(p.template,true,JSON.stringify(p));
         assert.ok(Object.keys(p.values).length>0);
+        if(name==="music") {
+          assert.deepEqual(p.values,{music_exe:"MusicBee.exe",music_prob:70});
+          assert.equal((await post({...p,op:"update",values:{music_prob:101}})).status,400);
+        }
         if(name==="typewriter") {
           assert.ok(!("anim" in p.values));
           assert.equal(p.values.background_opacity,220);
@@ -235,6 +241,71 @@ test(
       const cleared=await (await post({...disconnected,op:"save"})).json();
       assert.equal(cleared.exitBehaviors.type,undefined);
       assert.deepEqual(cleared.behaviors.type,steps);
+      // Drop DLLs under arbitrary paths while the same WebUI process is serving.
+      const original=readFileSync(cfg,"utf8");
+      const patch=fileURLToPath(new URL("../../PP_Patch/",import.meta.url));
+      const install=(kind,stem)=>{
+        const dir=join(root,"PP_Monitor",kind+"_patch","extensions","inside");
+        mkdirSync(dir,{recursive:true});
+        const dll=join(dir,"unknown.dll");
+        const build=spawnSync("gcc",["-shared","-O2","-static","-I"+join(patch,"include"),
+          join(patch,"devkit",stem+".c"),join(patch,"devkit","plugin.def"),"-o",dll],
+          {windowsHide:true,encoding:"utf8"});
+        assert.equal(build.status,0,build.stderr);
+        return dir;
+      };
+      const mdir=install("M","m_fullscreen_demo");
+      const rdir=install("R","r_ram_demo");
+      writeFileSync(join(mdir,"unrelated.dll"),"unrelated");
+      writeFileSync(join(mdir,"fullscreen_demo_config.json"),'{"custom":17}');
+      const found=await (await post({op:"monitor"})).json();
+      const m=found.monitors.find(p=>p.name==="fullscreen_demo");
+      const r=found.executors.find(p=>p.name==="ram_demo");
+      assert.equal(m.title,"全屏监控示例");
+      assert.equal(r.title,"内存查询示例");
+      assert.equal(m.ports[0].label,"全屏示例");
+      assert.equal(r.ports[0].id,"demo_fullscreen");
+      assert(found.modes.includes("demo_fullscreen"));
+      // Serial-only R plugins accept every M output, including new modes.
+      for (const name of ["coin_rain","response"]) {
+        const target=found.executors.find(p=>p.name===name);
+        assert.deepEqual(target.ports.map(p=>p.id),["*"]);
+        const trigger=inputTrigger(target);
+        assert.equal(trigger.label,"通用触发");
+        assert(found.modes.every(mode=>trigger.accepts(mode)));
+      }
+      for (const name of ["typewriter","letter_rain"]) {
+        const trigger=inputTrigger(found.executors.find(p=>p.name===name));
+        assert.equal(trigger.label,"特殊触发");
+        assert(trigger.accepts("typing") && !trigger.accepts("music"));
+      }
+      assert(m.discovered && r.discovered && !m.enabled && !r.enabled);
+      assert(found.warnings.some(w=>w.includes("unrelated.dll")));
+      assert.equal(readFileSync(cfg,"utf8"),original);
+      assert.equal((await post({...cleared,op:"save"})).status,400);
+      const custom=await (await post({op:"parameters",name:m.name})).json();
+      assert.deepEqual(custom.values,{custom:17});
+      assert.equal((await post({...custom,op:"update",values:{custom:19}})).status,200);
+      m.enabled=r.enabled=true;
+      m.dll="untrusted.dll";
+      found.links=[{monitor:m.name,mode:"typing",exec:r.name}];
+      assert.equal((await post({...found,op:"save"})).status,400);
+      found.links[0].mode="demo_fullscreen";
+      found.links.push(
+        {monitor:"music",mode:"music",exec:"coin_rain"},
+        {monitor:"watching",mode:"watching",exec:"coin_rain"},
+      );
+      assert.equal((await post({...found,op:"save"})).status,200);
+      const installed=JSON.parse(readFileSync(cfg,"utf8"));
+      assert.deepEqual(installed.bindings.demo_fullscreen,["ram_demo"]);
+      assert.deepEqual(installed.bindings.music,["coin_rain"]);
+      assert.deepEqual(installed.bindings.watching,["coin_rain"]);
+      assert.deepEqual(installed.links,found.links);
+      assert.equal(installed.monitors.find(p=>p.name===m.name).dll,join("M_patch","extensions","inside","unknown.dll"));
+      rmSync(join(rdir,"unknown.dll"));
+      const missing=await (await post({op:"monitor"})).json();
+      assert(missing.executors.find(p=>p.name===r.name).missing);
+      assert.deepEqual(missing.links,found.links);
       const duplicate = spawnSync(join(root, "PlugPet.exe"), ["--web"], {
         windowsHide: true, timeout: 4000, encoding: "utf8",
         env: { ...process.env, WEBUI_NO_BROWSER: "1", WEBUI_PORT: port },

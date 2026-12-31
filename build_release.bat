@@ -89,30 +89,38 @@ popd
 exit /b 0
 
 :plugins
-call :plugin "%~1" "M_patch\Type Monitor" "M_patch\type" m_type.dll type_config.json
-if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-call :plugin "%~1" "M_patch\Watching Monitor" "M_patch\watching" m_watching.dll watching_config.json
-if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-call :plugin "%~1" "R_patch\Typewriter" "R_patch\typewriter" typewriter.dll typewriter_config.json
-if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-call :plugin "%~1" "R_patch\Letter Rain" "R_patch\letter_rain" letter_rain.dll letter_rain_config.json
-if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-call :plugin "%~1" "R_patch\Coin Rain" "R_patch\coin_rain" coin_rain.dll coin_rain_config.json
-if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-call :plugin "%~1" "R_patch\Response" "R_patch\response" response.dll response_config.json
-exit /b %ERRORLEVEL%
+for %%G in (M_patch R_patch) do (
+    for /D %%D in ("%SRC%\PP_Patch\%%G\*") do (
+        if exist "%%~fD\makefile" (
+            call :plugin "%~1" "%%~fD" "%%G"
+            if errorlevel 1 exit /b 1
+        )
+    )
+)
+exit /b 0
 
 :plugin
-set "SOURCE=%SRC%\PP_Patch\%~2"
+set "SOURCE=%~2"
 if /I "%~1"=="build" goto build_plugin
-set "DEST=%MON%\%~3"
+if not exist "%SOURCE%\*.dll" exit /b 1
+for %%F in ("%SOURCE%\*.dll") do (
+    call :publish_plugin "%~3" "%%~nF"
+    if errorlevel 1 exit /b 1
+)
+exit /b 0
+
+:publish_plugin
+set "NAME=%~2"
+if /I "%~1"=="M_patch" if /I "%NAME:~0,2%"=="m_" set "NAME=%NAME:~2%"
+set "DEST=%MON%\%~1\%NAME%"
 if not exist "%DEST%\." (
     mkdir "%DEST%"
     if errorlevel 1 exit /b 1
 )
-call :copy_file "%SOURCE%\%~4" "%DEST%\%~4"
+call :copy_file "%SOURCE%\%~2.dll" "%DEST%\%~2.dll"
 if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-call :seed "%SOURCE%\%~5" "%DEST%\%~5"
+if not exist "%SOURCE%\%NAME%_config.json" exit /b 0
+call :seed "%SOURCE%\%NAME%_config.json" "%DEST%\%NAME%_config.json"
 exit /b %ERRORLEVEL%
 
 :build_plugin

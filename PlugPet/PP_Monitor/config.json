@@ -17,6 +17,14 @@
       "enabled": true,
       "cooldown_ms": 10000,
       "config": {}
+    },
+    {
+      "name": "music",
+      "dll": "..\\PP_Patch\\M_patch\\Music Monitor\\m_music.dll",
+      "enabled": true,
+      "persist": false,
+      "cooldown_ms": 10000,
+      "config": {}
     }
   ],
   "executors": [
@@ -48,11 +56,13 @@
   "bindings": {
     "typing": [ "typewriter" ],
     "watching": [ "coin_rain" ],
+    "music": [ "coin_rain" ],
     "always": []
   },
   "links": [
     { "monitor": "type", "mode": "typing", "exec": "typewriter" },
-    { "monitor": "watching", "mode": "watching", "exec": "coin_rain" }
+    { "monitor": "watching", "mode": "watching", "exec": "coin_rain" },
+    { "monitor": "music", "mode": "music", "exec": "coin_rain" }
   ],
   "behaviors": {
     "type": [ { "type": "serial", "cmd": "sa:7,0,0,,0,,,0,0" } ]

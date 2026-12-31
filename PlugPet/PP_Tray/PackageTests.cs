@@ -18,7 +18,7 @@ static class PackageTests {
     static string PathFor(string file) {return Path.Combine(root,file);}
     static string[] Keep={
         "PlugPet.ini","webui.port","PP_Monitor/config.json","PP_Monitor/wireless.dat",
-        "PP_Monitor/R_patch/typewriter/typewriter_config.json",
+        "PP_Monitor/R_patch/typewriter/typewriter_config.json","PP_Monitor/M_patch/music/music_config.json",
         "PP_Monitor/M_patch/type/type_config.json","PP_Monitor/R_patch/custom/custom.dll",
         "sdcard/config.txt","sdcard/anim/user/a.espimg","sdcard/ui/web0.txt","PP_Assistant.html.bak"
     };
@@ -132,15 +132,18 @@ static class PackageTests {
             Verify(false);
             Console.WriteLine("PASS interrupted installation recovery");
             const string typing="PP_Monitor/R_patch/typewriter/typewriter.dll";
+            const string music="PP_Monitor/M_patch/music/m_music.dll";
+            File.Delete(PathFor(music));
             File.Delete(PathFor(typing));
             pkg=Fixture(target,"release/");
             target.Stage(pkg,CancellationToken.None);
             target.Apply(3);
-            Assert(!File.Exists(PathFor(typing)) && target.Current=="261218");
+            Assert(!File.Exists(PathFor(typing)) && !File.Exists(PathFor(music)) && target.Current=="261218");
             target.Rollback();
+            File.WriteAllText(PathFor(music),Original(music));
             File.WriteAllText(PathFor(typing),Original(typing));
             Verify(false);
-            Console.WriteLine("PASS legacy installation without typewriter");
+            Console.WriteLine("PASS legacy installation without typewriter and music");
             pkg=Fixture(target,"release/");
             target.Stage(pkg,CancellationToken.None);
             target.Apply(3);

@@ -295,15 +295,14 @@ int plugin_reconfigure(const char *config_json)
 }
 
 const plugin_port_desc s_inputs[] = {
-    {"watching", "观影", "全屏观影时持续生成金币字母雨"},
-    {"game", "游戏", "全屏游戏时持续生成金币字母雨"},
+    {"*", "通用", "任意监控模式激活时持续生成金币雨"},
 };
 
 const plugin_manifest s_manifest = {
     "金币雨",
     "通过 ml 的 button 生成金色圆形字母雨；不需要打字，按 tick 自动生成。",
     "R",
-    2,
+    1,
     s_inputs,
     0,
     nullptr,
@@ -312,7 +311,7 @@ const plugin_manifest s_manifest = {
 const plugin_api s_api = {
     PLUGIN_API_VERSION,
     "coin_rain",
-    "1.1.0",
+    "1.2.0",
     100,                            /* 100ms tick：生成/到期检查 */
     plugin_init,
     plugin_shutdown,

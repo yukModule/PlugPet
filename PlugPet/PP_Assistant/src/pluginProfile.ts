@@ -1,6 +1,10 @@
 // Only settings exposed by the plugin editor travel to the card. Never send
 // host paths, revisions, transport credentials or opaque plugin settings.
-type Plugin = { name: string; enabled: boolean; persist?:boolean; cooldown_ms?: number | null };
+export type Port = {id:string; label:string; description?:string};
+export type Plugin = {
+  title?:string; description?:string; version?:string; ports?:Port[]|null;
+  discovered?:boolean; missing?:boolean;
+  name: string; enabled: boolean; persist?:boolean; cooldown_ms?: number | null };
 export type Action =
   | { type: "serial"; cmd: string }
   | { type: "delay"; ms: number }
@@ -19,6 +23,7 @@ export function validAction(a: Action) {
   }
 }
 export type State = {
+  warnings?: string[];
   exitBehaviors?: Record<string,Action[]>;
   behaviors?: Record<string,Action[]>;
   running: boolean;
@@ -52,7 +57,8 @@ export function profile(state: State, params: Params[], keys: string[]) {
   return prefix + JSON.stringify({
     exitBehaviors: state.exitBehaviors && Object.fromEntries(monitors.map(({name})=>[name,state.exitBehaviors?.[name] ?? []])),
     behaviors: state.behaviors && Object.fromEntries(monitors.map(({name})=>[name,state.behaviors?.[name] ?? []])),
-    plugins: groups.map(({name,enabled,cooldown_ms,persist}) => ({name,enabled,cooldown_ms,persist})),
+    plugins: groups.map(p => ({name:p.name,enabled:p.enabled,cooldown_ms:p.cooldown_ms,
+      persist:monitors.includes(p)?p.persist:undefined})),
     links: links.map(({monitor,mode,exec})=>({monitor,mode,exec})), always, parameters,
   });
 }
@@ -65,7 +71,6 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
     && data.links.length <= 32 && data.always.length <= 8);
   const next = structuredClone(local);
   const plugins = [...next.monitors,...next.executors];
-  check(data.plugins.length === plugins.length);
   // Keep typing links and actions from cards saved before the monitor was renamed.
   if (next.monitors.some(m=>m.name==="type") && !plugins.some(p=>p.name==="activity") &&
       data.plugins.some((p:Plugin)=>p.name==="activity")) {
@@ -85,7 +90,20 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
         delete p.values[key];
     }
   }
+  // A card can predate any installed plugin. Keep local settings and all
+  // wiring involving those plugins, but reject dangling references on the card.
+  const extra = new Set(plugins.map(p=>p.name));
+  for (const p of data.plugins) check(extra.delete(p.name));
+  const involvesExtra = (l: State["links"][number])=>extra.has(l.monitor) || extra.has(l.exec);
+  check(!data.links.some(involvesExtra) && !data.always.some((name:string)=>extra.has(name)) &&
+    !data.parameters.some((p:Params)=>extra.has(p.name)));
+  for (const name of extra)
+    check(!Object.hasOwn(data.behaviors ?? {},name) && !Object.hasOwn(data.exitBehaviors ?? {},name));
+  data.links.push(...next.links.filter(involvesExtra));
+  data.always.push(...next.always.filter(name=>extra.has(name)));
+  check(data.links.length<=32 && data.always.length<=8);
   for (const plugin of plugins) {
+    if (extra.has(plugin.name)) continue;
     const item = data.plugins.find((p: Plugin)=>p.name === plugin.name);
     check(item && typeof item.enabled === "boolean");
     plugin.enabled = item.enabled;
@@ -101,7 +119,10 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
   const executors = next.executors.map(e=>e.name);
   next.links = data.links.map(({monitor,mode,exec}: State["links"][number])=>{
     check(next.monitors.some(m=>m.name === monitor) && next.modes.includes(mode) && executors.includes(exec));
-    check(monitor!=="type" || mode==="typing");
+    const ports=next.monitors.find(m=>m.name===monitor)?.ports;
+    const receiver=next.executors.find(r=>r.name===exec)!;
+    const existing=local.links.some(l=>l.monitor===monitor && l.mode===mode && l.exec===exec);
+    check(existing || ((!ports || ports.some(p=>p.id===mode)) && inputTrigger(receiver)?.accepts(mode)));
     return {monitor,mode,exec};
   });
   check(data.always.every((name:string)=>executors.includes(name)));
@@ -146,11 +167,32 @@ export function decodeProfile(text: string, local: State, files: Params[], keys:
   return {next, changes};
 }
 
-export const pluginNames = new Map(Object.entries({
-  type: "打字监控",
-  watching: "全屏观影",
-  typewriter: "打字机",
-  letter_rain: "字母雨",
-  coin_rain: "金币雨",
-  response: "通用响应",
-}));
+export function outputModes(state: State, plugin: Plugin) {
+  if (plugin.ports) return plugin.ports.map(p=>p.id);
+  const linked=state.links.filter(l=>l.monitor===plugin.name).map(l=>l.mode);
+  return [...new Set([...state.modes,...linked])];
+}
+
+// A response has a single socket. Its declared inputs constrain the modes
+// accepted there. The actual mode always comes from the monitor's output.
+export function inputTrigger(plugin: Plugin) {
+  const ports=plugin.ports;
+  if (ports?.length===0) return undefined;
+  const generic=!ports || ports.some(p=>p.id==="*");
+  return {
+    label: generic ? "通用触发" : "特殊触发",
+    title: generic ? "可连接多个监控插件的任意输出" :
+      "接受的模式 · "+ports.map(p=>p.label ? p.label+" ("+p.id+")" : p.id).join("、"),
+    accepts: (mode:string)=>generic || ports.some(p=>p.id===mode),
+  };
+}
+
+export function portLabel(state: State, plugin: Plugin, id: string) {
+  const own=plugin.ports?.find(p=>p.id===id);
+  if (own?.label) return own.label;
+  for (const m of state.monitors) {
+    const port=m.ports?.find(p=>p.id===id);
+    if (port?.label) return port.label;
+  }
+  return id;
+}

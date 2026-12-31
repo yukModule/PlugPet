@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { ArrowUp, ArrowDown, Trash2, Unplug } from "lucide-vue-next";
-import { pluginNames, validAction, type Action, type State } from "./pluginProfile";
+import { validAction, type Action, type State } from "./pluginProfile";
 
-const props = defineProps<{link: State["links"][number]; actions: Action[]; exits: Action[]; persist:boolean; shared: number}>();
+const props = defineProps<{pluginNames:Map<string,string>; link: State["links"][number]; actions: Action[]; exits: Action[]; persist:boolean; shared: number}>();
 const emit = defineEmits<{close:[]; remove:[]; apply:[actions:Action[],exits:Action[],persist:boolean,openParams:boolean]}>();
 const dialog = ref<HTMLDialogElement>();
 const entering = ref<Action[]>(props.actions.map(a=>({...a})));

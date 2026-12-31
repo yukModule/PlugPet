@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { ref, watch, computed } from "vue";
+import { ref, watch, computed, onUnmounted } from "vue";
 import { bridge, applyMonitorLink } from "./bridge";
 import BehaviorEditor from "./BehaviorEditor.vue";
 import { fonts } from "./project";
 import MonitorTerminal from "./MonitorTerminal.vue";
 import Graph from "./Graph.vue";
 import { ConfigDeviceError, readPlugins, writePlugins } from "./workspace";
-import { pluginNames, profile, decodeProfile, type Action, type State, type Params } from "./pluginProfile";
+import { profile, decodeProfile, type Action, type State, type Params } from "./pluginProfile";
 const props = defineProps<{visible:boolean; connected:boolean; link:string; transferring:boolean; ask:(line:string)=>Promise<string>}>();
 const emit = defineEmits<{transfer:[boolean]}>();
 const view = ref("响应连线");
@@ -22,6 +22,9 @@ const params = ref<Params>(),
 const changed = computed(
   () => params.value && JSON.stringify(params.value) !== original.value,
 );
+const pluginNames = computed(()=>new Map(
+  [...(state.value?.monitors ?? []),...(state.value?.executors ?? [])].map(p=>[p.name,p.title || p.name])
+));
 const enabledPlugins = computed(() => [
   ...(state.value?.monitors ?? []).filter(p=>p.enabled).map(p=>({name:p.name,kind:"M"})),
   ...(state.value?.executors ?? []).filter(p=>p.enabled).map(p=>({name:p.name,kind:"R"})),
@@ -66,6 +69,8 @@ const titles: Record<string, string> = {
   typing_min_keys: "最少按键数",
   typing_window_ms: "统计窗口 (ms)",
   typing_prob: "打字基础概率 (%)",
+  music_exe: "音乐播放器进程",
+  music_prob: "听音乐概率 (%)",
   watch_exe: "播放器进程",
   browser_exe: "浏览器进程",
   prob_player: "播放器概率 (%)",
@@ -277,6 +282,29 @@ async function useLink() {
     busy.value=false;
   }
 }
+// While the graph is open, pick up newly copied DLLs without replacing edits.
+let scanning=false;
+function scanAllowed() {
+  return props.visible && !document.hidden && !busy.value && !wire.value && !dirty.value &&
+    !changed.value && view.value==="响应连线";
+}
+const scanTimer=window.setInterval(async()=>{
+  const current=state.value;
+  if (!current || scanning || !scanAllowed()) return;
+  scanning=true;
+  try {
+    const next=await bridge<State>("monitor");
+    if (!scanAllowed() || current!==state.value) return;
+    if (next.revision!==current.revision) {
+      state.value=next;
+      snapshot.value=JSON.stringify(next);
+      params.value=undefined;
+      status.value="目录或配置有变化，已更新插件。勾选新插件并保存后生效。";
+    } else updateRunning(next.running);
+  } catch { /* retain the current graph while the local host restarts */ }
+  finally { scanning=false; }
+},4000);
+onUnmounted(()=>window.clearInterval(scanTimer));
 watch(()=>props.visible,visible=>{
   if (visible) {
     void refreshLink();
@@ -304,6 +332,7 @@ watch(()=>props.visible,visible=>{
       <span class="grow" />
       <button class="output" @click="view='输出与同步'">输出 · {{wifi === undefined ? '未知' : wifi ? 'Wi-Fi' : 'USB'}}{{ mismatch ? ' · 与当前连接不同' : '' }}</button>
     </div>
+    <div v-if="state?.warnings?.length" role="status">{{ state.warnings.join(" · ") }}</div>
     <div v-if="state" v-show="view==='输出与同步'" class="profileSync" :class="{ mismatch }">
       <div><strong>插件输出 · {{ wifi === undefined ? '未知' : wifi ? 'Wi-Fi' : 'USB' }}</strong>
         <small v-if="connected && link==='Web Serial'">直连独占串口，请断开并改用共享连接。</small>
@@ -326,10 +355,10 @@ watch(()=>props.visible,visible=>{
         <small>保存后重启 Monitor 生效</small></label
       >
       <div v-show="view==='响应连线'"><Graph :key="snapshot" :state="state" :busy="busy" @edit="editWire" /></div>
-      <BehaviorEditor v-if="wire" :link="wire" :persist="!!recognizer?.persist" :actions="state.behaviors?.[wire.monitor] ?? []" :exits="state.exitBehaviors?.[wire.monitor] ?? []"
+      <BehaviorEditor v-if="wire" :plugin-names="pluginNames" :link="wire" :persist="!!recognizer?.persist" :actions="state.behaviors?.[wire.monitor] ?? []" :exits="state.exitBehaviors?.[wire.monitor] ?? []"
         :shared="state.links.filter(l=>l.monitor===wire?.monitor).length"
         @close="selected=-1" @remove="removeWire" @apply="applyActions" />
-      <MonitorTerminal v-if="visible && view==='Monitor 终端'" @running="updateRunning" />
+      <MonitorTerminal :plugin-names="pluginNames" v-if="visible && view==='Monitor 终端'" @running="updateRunning" />
       <div v-show="view==='插件参数'" class="parameterPane">
         <div class="tools" v-if="enabledPlugins.length">
           <button
@@ -347,6 +376,7 @@ watch(()=>props.visible,visible=>{
           <strong>{{ params.dll || params.name }}</strong>
           <p>{{ params.source }} {{ params.template ? ' · 已读取 DLL 参数模板' : '' }}</p>
           <p v-if="!Object.keys(params.values).length">没有可编辑参数。请检查 DLL 是否提供 PP_CONFIG 或同目录的 {{ params.name }}_config.json。</p>
+          <p v-if="params.name==='music'">默认检测 MusicBee.exe，支持后台播放。多个播放器进程名用英文逗号分隔。可在「Monitor 终端」查看分数，无需连线。</p>
           <p v-if="params.name==='response'">进入指令必填。延迟指令从进入成功后开始计时，退出指令在插件停用时发送。</p>
           <p v-if="params.name === 'typewriter'">在「响应连线」中点击打字机连线，设置进入和退出时播放动画的串口指令。</p>
           <div v-if="params.name === 'typewriter' && params.values.text_color" class="typePreview">

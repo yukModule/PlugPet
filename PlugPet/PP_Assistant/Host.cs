@@ -13,7 +13,7 @@ using System.Security.Cryptography;
 using System.Web.Script.Serialization;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
-class Host {
+partial class Host {
     const string Bus = "PlugPetBus.dll";
     [DllImport(Bus,ExactSpelling=true,CharSet=CharSet.Unicode)] static extern int active(string port);
     [DllImport(Bus,ExactSpelling=true,CharSet=CharSet.Unicode)] static extern int attach(string port);
@@ -73,8 +73,8 @@ class Host {
         Require(!String.IsNullOrWhiteSpace(text) && text.IndexOfAny(new[]{'\r','\n','\0'})<0 &&
             utf.GetByteCount(text)<(type=="wait_serial"?128:256),"指令或文本为空、过长或包含换行");
     }
-    static void Save(Map cfg,Map body,string revision) {
-        Require((string)body["revision"]==revision,"配置已变更，请刷新后再编辑");
+    static void Save(Map cfg,Map body,string revision,Catalog catalog) {
+        Require((string)body["revision"]==catalog.revision,"配置已变更，请刷新后再编辑");
         foreach(string group in new[]{"monitors","executors"}) {
             foreach(var item in Items(cfg,group)) {
                 var edit=Items(body,group).Single(i=>Name(i)==Name(item));
@@ -91,15 +91,16 @@ class Host {
         if(body.ContainsKey("showTray")) cfg["hidden_start"]=!(bool)body["showTray"];
         var bindings=(Map)cfg["bindings"];
         Require(cfg.ContainsKey("links") && bindings.ContainsKey("always"),"需要 v3 配置");
-        var modes=Modes(cfg);
+        var modes=catalog.ModesFor(cfg);
         var monitors=Items(cfg,"monitors").Select(Name);
         var executors=Items(cfg,"executors").Select(Name);
         var previous=Items(cfg,"links");
         var links=Items(body,"links").Select(l=>{
             string m=(string)l["monitor"],mode=(string)l["mode"],r=(string)l["exec"];
             Require(monitors.Contains(m) && modes.Contains(mode) && executors.Contains(r),"无效的插件连线");
-            return previous.FirstOrDefault(old=>(string)old["monitor"]==m && (string)old["mode"]==mode && (string)old["exec"]==r)
-                ?? new Map{{"monitor",m},{"mode",mode},{"exec",r}};
+            var existing=previous.FirstOrDefault(old=>(string)old["monitor"]==m && (string)old["mode"]==mode && (string)old["exec"]==r);
+            Require(existing!=null || catalog.CanOutput(m,mode),"该监控插件未声明此输出模式");
+            return existing ?? new Map{{"monitor",m},{"mode",mode},{"exec",r}};
         }).ToArray();
         var always=((object[])body["always"]).Cast<string>().Distinct().ToArray();
         Require(links.Length<=32 && always.Length<=8 && always.All(executors.Contains),"连线或常驻插件超限");
@@ -123,8 +124,10 @@ class Host {
             if(previous.Where(l=>(string)l["mode"]==mode).SequenceEqual(links.Where(l=>(string)l["mode"]==mode))) continue;
             var targets=links.Where(l=>(string)l["mode"]==mode).Select(l=>(string)l["exec"]).Distinct().ToArray();
             Require(targets.Length<=8,"每种模式最多 8 个响应");
-            if(bindings.ContainsKey(mode)) bindings[mode]=targets;
+            bindings[mode]=targets;
         }
+        Require(bindings.Count<=16,"Monitor 最多支持 16 种绑定（含常驻）");
+        catalog.PrepareSave(cfg);
         ReplaceConfig(config,cfg,revision);
     }
     static void ReplaceConfig(string path,Map cfg,string revision) {
@@ -160,6 +163,7 @@ class Host {
     }
     static object Parameters(Map body,bool write) {
         var cfg=(Map)json.DeserializeObject(File.ReadAllText(config,utf));
+        new Catalog(cfg,"");
         var plugin=Items(cfg,"monitors").Concat(Items(cfg,"executors")).Single(m=>Name(m)==(string)body["name"]);
         string name=Name(plugin);
         Require(System.Text.RegularExpressions.Regex.IsMatch(name,@"^[a-zA-Z0-9_-]+$"),"无效插件名");
@@ -270,14 +274,17 @@ class Host {
         }
         byte[] raw=File.ReadAllBytes(config);
         var cfg=(Map)json.DeserializeObject(utf.GetString(raw).TrimStart('\uFEFF'));
+        var revision=Revision(raw);
+        var catalog=new Catalog(cfg,revision);
         if(op=="save") {
-            Save(cfg,body,Revision(raw));
+            Save(cfg,body,revision,catalog);
             return MonitorApi(body,"monitor");
         }
         using(var p=MonitorProcess()) return new {
-            behaviors=Behaviors(cfg,"behaviors"), exitBehaviors=Behaviors(cfg,"exitBehaviors"), running=p!=null, showTray=!(cfg.ContainsKey("hidden_start") && (bool)cfg["hidden_start"]), revision=Revision(raw), modes=Modes(cfg),
-            monitors=Items(cfg,"monitors").Select(m=>new {name=Name(m),enabled=m["enabled"],persist=m.ContainsKey("persist") && (bool)m["persist"],cooldown_ms=m.ContainsKey("cooldown_ms")?m["cooldown_ms"]:null}),
-            executors=Items(cfg,"executors").Select(m=>new {name=Name(m),enabled=m["enabled"]}),
+            behaviors=Behaviors(cfg,"behaviors"), exitBehaviors=Behaviors(cfg,"exitBehaviors"), running=p!=null, showTray=!(cfg.ContainsKey("hidden_start") && (bool)cfg["hidden_start"]), revision=catalog.revision, modes=catalog.ModesFor(cfg),
+            warnings=catalog.warnings,
+            monitors=Items(cfg,"monitors").Select(catalog.Describe),
+            executors=Items(cfg,"executors").Select(catalog.Describe),
             links=Items(cfg,"links").Select(l=>new {monitor=l["monitor"],mode=l["mode"],exec=l["exec"]}),
             always=((Map)cfg["bindings"])["always"]
         };
@@ -456,7 +463,7 @@ class Host {
         var info=(Map)parser.DeserializeObject(utf.GetString(manifest));
         int hostApi=(int)info["hostApi"];
         Require((string)info["version"]==tag.Substring(tag.Length-6),"发布版本与清单不一致");
-        Require(hostApi==8,"需要更新桌面程序，请打开「检查所有更新」。");
+        Require(hostApi==9,"需要更新桌面程序，请打开「检查所有更新」。");
         byte[] html=Fetch(url+"PP_Assistant.html",8388608);
         Require(Digest(html)==(string)info["htmlSha256"] && utf.GetString(html).Contains("name=\"plugpet-version\" content=\""+info["version"]+"\""),"页面校验失败");
         return html;

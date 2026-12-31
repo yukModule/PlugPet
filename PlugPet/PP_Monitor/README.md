@@ -16,7 +16,7 @@ Win32 托盘程序：全局键盘监听 + 串口绑定 + **M/R 插件宿主**。
 回归测试可在仓库根目录运行 `gcc shared/serial_bus_test.c -o bus-test.exe` 后执行测试程序。它使用 Windows 双进程和本地字节管道，覆盖两种启动顺序、分段写入、接收广播和关闭后的通信。真实 USB 驱动行为需另行实测。
 
 - **M（监控型）**：每隔 `analysis_interval_ms`（默认 5s）在独立线程中
-  **并行**分析用户行为，报告 `typing` / `watching`
+  **并行**分析用户行为，报告 `typing` / `watching` / `music`
   的概率；
 - **R（执行型）**：宿主取概率最高（≥ `min_probability`）的模式，启用
   `bindings` 绑定的 R 插件；然后进入该 M 插件的 `cooldown_ms`（默认 10s）
@@ -121,7 +121,9 @@ build_release.bat           :: 装配助手、宿主和 6 个插件到 release\
     { "name": "type", "dll": "M_patch\\type\\m_type.dll",
       "enabled": true, "cooldown_ms": 10000, "config": {} },
     { "name": "watching", "dll": "M_patch\\watching\\m_watching.dll",
-      "enabled": true, "cooldown_ms": 10000, "config": {} }
+      "enabled": true, "cooldown_ms": 10000, "config": {} },
+    { "name": "music", "dll": "M_patch\\music\\m_music.dll",
+      "enabled": true, "persist": false, "cooldown_ms": 10000, "config": {} }
   ],
   "executors": [
     { "name": "letter_rain", "dll": "R_patch\\letter_rain\\letter_rain.dll",
@@ -132,11 +134,13 @@ build_release.bat           :: 装配助手、宿主和 6 个插件到 release\
   "bindings": {
     "typing":   [ "letter_rain" ],
     "watching": [ "coin_rain" ],
+    "music": [ "coin_rain" ],
     "always": []
   },
   "links": [
     { "monitor": "type", "mode": "typing",   "exec": "letter_rain" },
-    { "monitor": "watching", "mode": "watching", "exec": "coin_rain" }
+    { "monitor": "watching", "mode": "watching", "exec": "coin_rain" },
+    { "monitor": "music", "mode": "music", "exec": "coin_rain" }
   ],
   "behaviors": {
     "type": [
@@ -206,6 +210,7 @@ v4 在 `plugin_api` 末尾增加 `manifest`（`display_name` / `description` /
 ```
 M_patch/type/type_config.json
 M_patch/watching/watching_config.json
+M_patch/music/music_config.json
 R_patch/letter_rain/letter_rain_config.json
 R_patch/coin_rain/coin_rain_config.json
 ```

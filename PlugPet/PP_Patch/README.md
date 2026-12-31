@@ -4,14 +4,15 @@
 
 | 类型 | 作用 | 发布目录 | 生命周期 |
 |---|---|---|---|
-| **M** 监控型 | 每 5s（可配）并行分析用户行为，报告 `typing` / `watching` 的概率 | `release/PP_Monitor/M_patch/` | 加载后常驻启用 |
-| **R** 执行型 | 执行串口命令调控 ESP32 | `release/PP_Monitor/R_patch/` | 概率最高的模式命中的 `bindings` 才启用 |
+| **M** 监控型 | 每 5s（可配）并行分析用户行为，报告 `typing` / `watching` / `music` 的概率 | `release/PP_Monitor/M_patch/` | 加载后常驻启用 |
+| **R** 执行型 | 执行串口命令调控 ESP32 | `release/PP_Monitor/R_patch/` | 由胜出的 M 及输出模式对应的连线启用，也可设置常驻 |
 
 ```
 PP_Patch/
   include/plugin_api.h                 共用 ABI（PLUGIN_API_VERSION = 4）
   devkit/                             可编译的 M/R 最小示例
   M_patch/Type Monitor/            m_type.dll  打字监控
+  M_patch/Music Monitor/               m_music.dll     听音乐监控
   M_patch/Watching Monitor/            m_watching.dll  全屏观影
   R_patch/Typewriter/                  typewriter.dll  打字机（三行滚动）
   R_patch/Letter Rain/                 letter_rain.dll 打字字母雨
@@ -21,18 +22,18 @@ PP_Patch/
 
 ## 通用响应
 
-`response.dll` 是 ABI v4 的 R 插件。发布包默认注册该插件，默认打字绑定[打字机](R_patch/Typewriter/README.md)，观影绑定金币雨。保留旧版宿主配置的用户可将 [发布包配置](../../release/PP_Monitor/config.json) 中名为 `response` 的条目合并到 `executors`，再重载宿主。
+`response.dll` 是 ABI v4 的 R 插件。发布包默认注册该插件，默认打字绑定[打字机](R_patch/Typewriter/README.md)，观影和音乐都绑定金币雨。保留旧版宿主配置的用户可将 [发布包配置](../../release/PP_Monitor/config.json) 中名为 `response` 的条目合并到 `executors`，再重载宿主。
 
-在上位机「监控助手」选中「通用响应」，可编辑 [response_config.json](R_patch/Response/response_config.json)。每个动作是一条 UTF-8 串口命令，最多 255 字节。
+在 WebUI「插件管理 → 插件参数」选中「通用响应」，可编辑 [response_config.json](R_patch/Response/response_config.json)。每个动作是一条 UTF-8 串口命令，最多 255 字节。
 
 | 字段 | 执行时机 | 示例 |
 |---|---|---|
 | `enter` | 插件启用且设备连接时，必填 | `sa:1` |
-| `after` | 从激活或最近一次按键起等待指定时长，执行一次。留空可关闭 | `sa:0` |
+| `after` | 从进入指令成功入队起等待指定时长，执行一次。留空可关闭 | `sa:0` |
 | `delay_ms` | 等待时间，范围 0–3600000 毫秒 | `5000` |
 | `exit` | 停用时执行，留空可关闭 | `sa:0` |
 
-延时动作执行后，再次按键会触发激活动作。处于激活状态时，宿主热重载有效配置会先执行旧退出动作，再执行新激活动作。配置解析失败时继续使用原配置。上位机本地节点测试可停止后重新运行。
+通用响应和金币雨接受任意 M 输出，不接收键盘事件。打字机和字母雨通过按键回调处理输入。处于激活状态时，宿主热重载有效配置会先执行旧退出动作，再执行新激活动作。配置解析失败时继续使用原配置。上位机本地节点测试可停止后重新运行。
 
 ## 分析/切换流程
 
@@ -41,12 +42,14 @@ PP_Patch/
   M 插件并行 on_analyze() -> report_probability("typing", 90) ...
         │
         ▼ 宿主取概率最高者（>= min_probability）
-  启用 bindings[模式] 绑定的 R；进入该 M 的 cooldown_ms（默认 10s）
+  按 links 中的 M 名、模式和 R 名启用对应响应，进入该 M 的 cooldown_ms（默认 10s）
         │  冷却期间：不分析、不切换，已启用 R 继续 on_key/on_tick
         ▼
   冷却后的下一次分析：新模式 -> 停旧 R、启用新 R；
-                     无行为 >= min_probability -> 停掉当前 R
+                     无行为 >= min_probability -> 由 persist 决定是否沿用
 ```
+
+有 `links` 时，未连线的模式只显示评分。只有旧配置省略 `links` 才按 `bindings[模式]` 匹配。常驻响应由 `bindings.always` 单独控制。
 
 不同 M 插件的 `on_analyze` 在不同线程**并行**；同一插件的
 `on_key`/`on_analyze`/`on_tick`/`reconfigure` 由宿主串行化。
@@ -58,11 +61,21 @@ PP_Patch/
 - DLL 只导出 `plugin_get_api()`，返回静态 `plugin_api` 表；
 - **v4 新增 `manifest`**（`plugin_manifest`）：`display_name`、`description`、
   `kind`（M/R）、`inputs`/`outputs`（`plugin_port_desc` 数组）。PP_Assistant
-  用它绘制 M/R 节点与输入/输出端口。ABI v4 插件可省略 manifest。此时
-  助手会提示端口描述缺失。
-- M 的 `outputs` 列出可能 `report_probability()` 的模式；物理上仍是一个
-  “模式输出”口。R 的 `inputs` 列出接受的绑定模式（例如 letter_rain: typing，
-  coin_rain: watching/game），`always` 由助手额外提供。
+  直接用它绘制节点，每个 M 输出模式各有一个端口。R 的输入合并为一个触发口。
+  声明 `*` 时显示「通用触发」，允许多个 M 的任意模式连接。只声明具体模式时
+  显示「特殊触发」，只接受列出的模式。连线保存 M 的实际输出模式。
+  省略 manifest 时使用内部名称，R 兼容通用触发。
+- 安装时将可信的 x64 DLL 和可选的 `<name>_config.json` 放进
+  `release/PP_Monitor/M_patch/<name>/` 或 `R_patch/<name>/`。
+  本机 WebUI 的「响应连线」空闲时每 4 秒重新扫描子目录。新插件默认关闭，
+  勾选、连线并保存即可。无需预先改 config.json、宿主或 HTML。
+- 按 devkit 示例导出 `plugin_get_api`，使用静态初始化的 ABI v4 表、
+  manifest、端口数组和 UTF-8 字符串。扫描只读 PE 文件，不执行 DLL。
+  运行时才组装描述表的插件无法自动识别。插件名全局唯一，M 的模式 ID
+  必须与 `report_probability()` 相符。各插件最多声明 8 个端口。
+- 源码发布时，根目录构建脚本遍历 M_patch、R_patch 下含 makefile 的一级目录。
+  每个目录仅放本插件产物。按 `m_<name>.dll` 或 `<name>.dll` 命名，
+  同名配置仅在目标目录缺少该文件时复制。
 - 宿主服务：
   - `send_line` / `is_connected` / `now_ms` / `log`；
   - `report_probability(mode, prob)` — M 专用，在 `on_analyze` 里报告概率；
@@ -84,7 +97,9 @@ PP_Patch/
     { "name": "type", "dll": "M_patch\\type\\m_type.dll",
       "enabled": true, "cooldown_ms": 10000, "config": {} },
     { "name": "watching", "dll": "M_patch\\watching\\m_watching.dll",
-      "enabled": true, "cooldown_ms": 10000, "config": {} }
+      "enabled": true, "cooldown_ms": 10000, "config": {} },
+    { "name": "music", "dll": "M_patch\\music\\m_music.dll",
+      "enabled": true, "persist": false, "cooldown_ms": 10000, "config": {} }
   ],
   "executors": [
     { "name": "letter_rain", "dll": "R_patch\\letter_rain\\letter_rain.dll",
@@ -95,6 +110,7 @@ PP_Patch/
   "bindings": {
     "typing":   [ "letter_rain" ],
     "watching": [ "coin_rain" ],
+    "music": [ "coin_rain" ],
     "always": []
   }
 }
@@ -113,6 +129,7 @@ PP_Patch/
 ```
 M_patch/type/{m_type.dll, type_config.json}
 M_patch/watching/{m_watching.dll, watching_config.json}
+M_patch/music/{m_music.dll, music_config.json}
 R_patch/typewriter/{typewriter.dll, typewriter_config.json}
 R_patch/letter_rain/{letter_rain.dll, letter_rain_config.json}
 R_patch/coin_rain/{coin_rain.dll, coin_rain_config.json}
@@ -129,6 +146,8 @@ R_patch/coin_rain/{coin_rain.dll, coin_rain_config.json}
 
 ```bat
 cd PlugPet\PP_Patch\M_patch\Type Monitor
+make
+cd ..\..\M_patch\Music Monitor
 make
 cd ..\..\M_patch\Watching Monitor
 make

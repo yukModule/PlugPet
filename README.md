@@ -123,7 +123,7 @@ PP_Monitor.exe --demo-watch     :: 测试观影模式
 ```
 Windows：全局键盘钩子 / 前台窗口 / 全屏检测 / 空闲时间
    └─ PP_Monitor 宿主
-        ├─ M 插件（监控型，并行分析）  type、watching
+        ├─ M 插件（监控型，并行分析）  type、watching、music
         ├─ 概率仲裁（最高且 ≥ 阈值）+ 冷却
         └─ R 插件（执行型）            typewriter、letter_rain、coin_rain、response
                 │ UART 115200 8N1（cn:esp 握手）
@@ -197,6 +197,8 @@ popd
 WebUI 的素材制作页可独立完成 GIF/图片导入、`.espimg` 生成并写入 `config.txt`，无需命令行。
 
 ## 插件使用
+
+[听音乐监控](PlugPet/PP_Patch/M_patch/Music%20Monitor/README.md)默认识别 MusicBee 后台播放。在「Monitor 终端」查看分数，在「插件参数」设置播放器和概率。发布配置中，听音乐和全屏观影分别连到金币雨。
 
 发布包默认将 `type` 的打字模式连到[打字机](PlugPet/PP_Patch/R_patch/Typewriter/README.md)：在「插件管理 → 插件参数 → 打字机」设置字号、文字颜色、文本框底色、边框颜色和背景透明度。动画在「响应连线」的进入和退出动作中配置。插件会显示全局按键，输入敏感信息前请暂停监控；只需切换动画时可改接[通用响应](PlugPet/PP_Patch/README.md#通用响应)。宿主 `config.json` 的 `hidden_start`、`analysis_interval_ms`、`min_probability`、`monitors`、`executors`、`bindings`、`links`、`behaviors` 等字段说明见 [PP_Monitor 说明](PlugPet/PP_Monitor/README.md)。
 

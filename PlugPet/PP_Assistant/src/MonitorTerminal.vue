@@ -2,7 +2,7 @@
 import { computed, ref, watch, onUnmounted } from "vue";
 import { ChartColumn, Terminal } from "lucide-vue-next";
 import { bridge } from "./bridge";
-import { pluginNames } from "./pluginProfile";
+defineProps<{pluginNames:Map<string,string>}>();
 
 type Snapshot = {running:false} | {running:true; log:string; scores:{name:string;value:number}[]};
 const emit = defineEmits<{running:[boolean]}>();

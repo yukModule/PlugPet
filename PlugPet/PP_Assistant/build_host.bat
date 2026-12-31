@@ -30,7 +30,7 @@ windres -I. app.rc -O coff -o "%OBJ%.res"
 if errorlevel 1 goto fail
 g++ -std=c++17 -Os -s -shared -static -Wall main.cpp "%OBJ%.o" "%OBJ%.res" -o "%OBJ%.dll" -lshell32 -luser32 -ladvapi32
 if errorlevel 1 goto fail
-"%CSC%" /nologo /codepage:65001 /platform:x64 /optimize+ /r:System.Security.dll /r:System.Web.Extensions.dll /lib:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF" /r:System.Drawing.dll /r:System.Xaml.dll /r:WindowsBase.dll /r:PresentationCore.dll /r:PresentationFramework.dll /r:System.IO.Compression.dll /r:System.Windows.Forms.dll /target:winexe /win32icon:..\PP_Assistant\plugpet.ico /out:"%OBJ%.exe" "%~dp0Host.cs" "%~dp0BackgroundCast.cs" DesktopPackage.cs Updater.cs
+"%CSC%" /nologo /codepage:65001 /platform:x64 /optimize+ /r:System.Security.dll /r:System.Web.Extensions.dll /lib:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF" /r:System.Drawing.dll /r:System.Xaml.dll /r:WindowsBase.dll /r:PresentationCore.dll /r:PresentationFramework.dll /r:System.IO.Compression.dll /r:System.Windows.Forms.dll /target:winexe /win32icon:..\PP_Assistant\plugpet.ico /out:"%OBJ%.exe" "%~dp0Host.cs" "%~dp0PluginImage.cs" "%~dp0PluginCatalog.cs" "%~dp0BackgroundCast.cs" DesktopPackage.cs Updater.cs
 if errorlevel 1 goto fail
 copy /y "%OBJ%.dll" "%OUT%\PlugPetBus.dll" >nul
 if errorlevel 1 goto fail

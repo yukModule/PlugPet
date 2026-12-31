@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { crc, ConfigDeviceError, matchesReply, ConfigTimeout, readPlugins, writePlugins } from "../src/workspace.ts";
-import { profile, decodeProfile } from "../src/pluginProfile.ts";
+import { profile, decodeProfile, portLabel, outputModes, inputTrigger } from "../src/pluginProfile.ts";
 
-const state = {monitors:[{name:"type",enabled:true,cooldown_ms:1000}],
+const state = {monitors:[{name:"type",ports:[{id:"typing",label:"打字"}],enabled:true,cooldown_ms:1000}],
   executors:[{name:"response",enabled:true}],always:["response"],modes:["typing"],
   links:[{monitor:"type",mode:"typing",exec:"response"}],revision:"localOnly",running:true};
 const files = [{name:"response",values:{enter:"sa:1", delay_ms:20, password:"private"},revision:"localOnly"}];
@@ -89,4 +89,47 @@ test("typewriter colors and opacity round-trip with strict ranges", () => {
   assert.deepEqual(restore(snapshot.replace('"font":24','"font":24,"anim":7')), []);
   for (const [from,to] of [["#abcdef","red"],["#999999","#aaa"],["220","256"],['"font":24','"font":26']])
     assert.throws(()=>restore(snapshot.replace(from,to)));
+});
+
+test("music settings round-trip and older profiles preserve local music wiring",()=>{
+  const current={...state,monitors:[...state.monitors,{name:"music",ports:[{id:"music",label:"听音乐"}],enabled:true,cooldown_ms:10000,persist:false}],
+    modes:["typing","music"], links:[...state.links,{monitor:"music",mode:"music",exec:"response"}],
+    behaviors:{music:[{type:"serial",cmd:"sa:2"}]}};
+  const player={name:"music",revision:"here",values:{music_exe:"MusicBee.exe",music_prob:70}};
+  const all=[...files,player], fields=[...keys,"music_prob","music_exe"];
+  assert.deepEqual(decodeProfile(text,current,all,fields).next,current);
+  const snapshot=profile(current,all,fields);
+  const decode=s=>decodeProfile(s,current,all,fields);
+  assert.deepEqual(decode(snapshot.replace('"music_prob":70','"music_prob":72')).changes,
+    [{...player,values:{music_prob:72}}]);
+  assert.throws(()=>decode(snapshot.replace('"mode":"music"','"mode":"typing"')));
+  assert.throws(()=>decode(snapshot.replace('"music_prob":70','"music_prob":110')));
+});
+
+test("multiple monitor modes share one trigger and preserve local links on import",()=>{
+  const sensor={name:"sensor",enabled:true,ports:[{id:"day",label:"白天"},{id:"night",label:"夜晚"}]};
+  const light={name:"light",enabled:true,ports:[{id:"night",label:"点亮"}],persist:false};
+  const generic={...state.executors[0],ports:[{id:"*",label:"通用"}]};
+  const current={...state,monitors:[...state.monitors,sensor],executors:[generic,light],
+    modes:["typing","day","night"],always:["response","light"],
+    links:[...state.links,{monitor:"sensor",mode:"day",exec:"light"}]};
+  const stale={...current,links:[{monitor:"sensor",mode:"unreported",exec:"light"}]};
+  assert.deepEqual(outputModes(stale,sensor),["day","night"]);
+  assert.deepEqual(outputModes(current,sensor),["day","night"]);
+  const special=inputTrigger(light);
+  assert.equal(special.label,"特殊触发");
+  assert(special.accepts("night") && !special.accepts("day"));
+  const shared=inputTrigger(generic);
+  assert.equal(shared.label,"通用触发");
+  assert(current.modes.every(shared.accepts));
+  assert.equal(inputTrigger({ports:[]}),undefined);
+  const wired={...current,links:[...current.links,
+    {monitor:"sensor",mode:"day",exec:"response"},{monitor:"sensor",mode:"night",exec:"response"}]};
+  const snapshot=profile(wired,files,keys);
+  assert.deepEqual(decodeProfile(snapshot,current,files,keys).next.links,wired.links);
+  assert.throws(()=>decodeProfile(snapshot.replace('"exec":"response"','"exec":"light"'),current,files,keys));
+  assert.equal(portLabel(current,light,"night"),"点亮");
+  assert.equal(portLabel(current,generic,"night"),"夜晚");
+  assert.deepEqual(decodeProfile(text,current,files,keys).next,current);
+  assert.throws(()=>decodeProfile(text.replace('"exec":"response"','"exec":"light"'),current,files,keys));
 });

@@ -4,6 +4,8 @@
 
 在同一 Windows 会话和账户下，以相同权限启动 WebUI 与 Monitor。在 WebUI 选择「共享连接」共用串口。烧录前请断开 WebUI 并从托盘退出 Monitor。
 
+新版 WebUI 在「插件管理 → 响应连线」中自动扫描 M_patch 和 R_patch。将可信的 x64 ABI v4 插件放到对应目录，空闲页面约 4 秒内会显示新节点。勾选插件并按需连线，再点「保存全部修改」。旧连线的模式不再匹配时，可点「改用」选择插件当前的输出。无需重新编译 PlugPet.exe 或 PP_Assistant.html。
+
 每个插件独立一个目录，DLL 与 `<name>_config.json` 放在一起：
 
 ```
@@ -14,6 +16,9 @@ release/PP_Monitor/
     type/
       m_type.dll                打字监控
       type_config.json
+    music/
+      m_music.dll                   听音乐监控
+      music_config.json
     watching/
       m_watching.dll                全屏播放识别
       watching_config.json
@@ -51,6 +56,7 @@ PP_Monitor.exe --demo-watch     :: 真机联调：强制全屏观影 → 金币�
 
 - 每 `analysis_interval_ms`（5s）所有 M 插件并行分析一次：
   - `type` 仅报告 typing 概率；
+  - `music` 默认识别 MusicBee 播放，后台也生效，默认 70 分。未连线时只在「Monitor 终端」显示评分。
   - `watching` 识别前台全屏播放器。浏览器和其它全屏应用通过 Windows 媒体会话的播放状态与标题匹配，支持副屏。
 - 宿主取概率最高（≥ 50）的模式，启用绑定 R，然后进入该 M 的
   `cooldown_ms`（10s）冷却；冷却期间 R 继续执行。
@@ -60,15 +66,17 @@ PP_Monitor.exe --demo-watch     :: 真机联调：强制全屏观影 → 金币�
 "bindings": {
   "typing":   [ "typewriter" ],
   "watching": [ "coin_rain" ],
+  "music": [ "coin_rain" ],
   "always": []
 }
 ```
 
 - 打字 → Typewriter 在顶部显示三行文字。打字监控连线进入时依次发送 `ul:all` 和 `sa:7,0,0,,0,,,0,0`。在「响应连线」编辑进入及退出动作。
-- 全屏播放 → Coin Rain 掉落金色圆形白字金币，每颗 lv 随机 0/1；
+- 听音乐和全屏观影分别连到金币雨。全屏观影还会执行原有的动画 5 指令。音乐未连接通用响应，播放音乐不会发送通用响应的进入、延时或退出指令。
+- 金币雨和通用响应都可连接任意 M 输出。勾选插件只允许宿主加载它，响应由已保存的连线决定。勾选「常驻」的 R 插件会独立运行。
 - 金币默认 `slot_count=16`、`spawn_interval_ms=500`；屏幕卡顿时继续调大
   `spawn_interval_ms` 或调小 `slot_count`（都在 `coin_rain_config.json`）。
-- 冷却后若没有新的高概率行为，当前 R 被停用并清理屏幕。
+- 冷却后没有模式达标时，是否保留原响应取决于上一个 M 的 `persist` 设置。
 
 ## 自检
 

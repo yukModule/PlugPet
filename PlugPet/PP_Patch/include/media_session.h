@@ -111,9 +111,11 @@ public:
         if (SUCCEEDED(initialized)) RoUninitialize();
     }
 
-    bool playing(const wchar_t *exe, const wchar_t *windowTitle) const
+    // Applications with their own identity can be recognized without reading
+    // track metadata. The visitor may stop after a matching session.
+    template<class Accept, class Visit>
+    bool any_session(Accept accept, Visit visit) const
     {
-        if (!windowTitle || !*windowTitle) return false;
         for (UINT32 i = 0; i < count && GetTickCount64() < deadline; ++i) {
             ComPtr<Session> session;
             HString app;
@@ -121,21 +123,31 @@ public:
             Status status{};
             if (FAILED(sessions->GetAt(i, session.GetAddressOf())) || !session ||
                 FAILED(session->get_SourceAppUserModelId(app.GetAddressOf())) ||
-                !same_app(app.GetRawBuffer(nullptr), exe) ||
+                !accept(app.GetRawBuffer(nullptr)) ||
                 FAILED(session->GetPlaybackInfo(playback.GetAddressOf())) || !playback ||
-                FAILED(playback->get_PlaybackStatus(&status)) || status != Status::Playing) continue;
+                FAILED(playback->get_PlaybackStatus(&status))) continue;
 
+            if (visit(app.GetRawBuffer(nullptr), status, session.Get())) return true;
+        }
+        return false;
+    }
+
+    bool playing(const wchar_t *exe, const wchar_t *windowTitle) const
+    {
+        if (!windowTitle || !*windowTitle) return false;
+        return any_session([&](const wchar_t *app) { return same_app(app, exe); },
+                           [&](const wchar_t *, Status status, Session *session) {
+            if (status != Status::Playing) return false;
             // Edge can label a video as Music. Match the active page instead of
             // trusting PlaybackType or counting playback in a background tab.
             ComPtr<Operation<Properties>> pending;
             ComPtr<Properties> props;
             HString title;
-            if (SUCCEEDED(session->TryGetMediaPropertiesAsync(pending.GetAddressOf())) &&
+            return SUCCEEDED(session->TryGetMediaPropertiesAsync(pending.GetAddressOf())) &&
                 finish(pending.Get(), props.GetAddressOf(), deadline) &&
                 SUCCEEDED(props->get_Title(title.GetAddressOf())) &&
-                matches_playback(status, windowTitle, title.GetRawBuffer(nullptr))) return true;
-        }
-        return false;
+                matches_playback(status, windowTitle, title.GetRawBuffer(nullptr));
+        });
     }
 };
 } // namespace media
